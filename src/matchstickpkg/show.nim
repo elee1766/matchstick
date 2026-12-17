@@ -6,7 +6,7 @@
 ##   showTopology - zone topology diagram (dot/d2/mermaid/ascii)
 ##   showJson     - full state as JSON
 
-import std/[options, tables, strutils, json, sequtils]
+import std/[options, tables, strutils, json]
 import ./types
 import ./writer
 
@@ -148,7 +148,6 @@ proc showRules*(state: FirewallState, srcName, dstName: string): string =
     if pol.src.zone == srcZone and pol.dst.zone == dstZone:
       policyStr = $pol.action
       policyLogged = pol.log
-      break
   if policyLogged: policyStr &= ", logged"
 
   w.line "  " & srcName & " -> " & dstName & " (policy: " & policyStr & ")"
@@ -206,7 +205,7 @@ proc showTopologyDot*(state: FirewallState): string =
                 else: "#ccffcc"
     let ifaces = if zone.interfaces.len > 0: "\\n" & zone.interfaces.join(", ")
                  else: "\\n(local)"
-    w.line "    " & name & " [fillcolor=\"" & color & "\", label=\"" & name & ifaces & "\"];"
+    w.line "    \"" & name & "\" [fillcolor=\"" & color & "\", label=\"" & name & ifaces & "\"];"
 
   w.emptyLine()
 
@@ -222,7 +221,7 @@ proc showTopologyDot*(state: FirewallState): string =
     let rc = countRulesForPair(state, src, dst)
     var edgeLabel = label
     if rc > 0: edgeLabel &= " (" & $rc & " rules)"
-    w.line "    " & src & " -> " & dst & " [label=\"" & edgeLabel &
+    w.line "    \"" & src & "\" -> \"" & dst & "\" [label=\"" & edgeLabel &
          "\", color=" & color & ", style=" & style & "];"
 
   w.line "}"
@@ -298,7 +297,10 @@ proc showTopologyAscii*(state: FirewallState): string =
     let ifaces = if zone.interfaces.len > 0: zone.interfaces.join(", ")
                  else: "(local)"
     let prefix = "  │  [" & name & "]"
-    w.line prefix & " ".repeat(max(1, 50 - prefix.len - ifaces.len)) & ifaces & " │"
+    # "│" is 3 bytes in UTF-8 but 1 display column; inner width between borders is 49 cols.
+    let prefixCols = prefix.len - 2
+    let pad = max(1, 51 - prefixCols - ifaces.len)
+    w.line prefix & " ".repeat(pad) & ifaces & " │"
   w.line "  └─────────────────────────────────────────────────┘"
 
   w.emptyLine()
@@ -352,7 +354,8 @@ proc showStateJson*(state: FirewallState): string =
 
   var hosts = newJArray()
   for name, host in state.hosts:
-    hosts.add %*{"name": name, "zone": host.zone.name, "addr4": host.addr4}
+    let zname = if host.zone != nil: host.zone.name else: ""
+    hosts.add %*{"name": name, "zone": zname, "addr4": host.addr4}
   root["hosts"] = hosts
 
   var services = newJArray()
@@ -392,7 +395,7 @@ proc showStateJson*(state: FirewallState): string =
   var dnats = newJArray()
   for dnat in state.dnatRules:
     var d = newJObject()
-    d["iface"] = newJString(dnat.iface.name)
+    if dnat.iface != nil: d["iface"] = newJString(dnat.iface.name)
     if dnat.daddr != "": d["daddr"] = newJString(dnat.daddr)
     if dnat.service.isSome: d["service"] = newJString(dnat.service.get.name)
     if dnat.proto.len > 0: d["proto"] = %dnat.proto

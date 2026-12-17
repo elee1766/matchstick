@@ -17,6 +17,39 @@ suite "IPv4 parsing":
       discard parseIpv4("1.2.3")
     expect ValueError:
       discard parseIpv4("1.2.3.4.5")
+    expect ValueError:
+      discard parseIpv4("1_0.0.0.1")
+    expect ValueError:
+      discard parseIpv4("+1.2.3.4")
+    expect ValueError:
+      discard parseIpv4("010.0.0.1")
+
+  test "validateIpv4":
+    check validateIpv4("192.168.1.1")
+    check validateIpv4("10.0.0.0/8")
+    check not validateIpv4("999.0.0.1")
+    check not validateIpv4("10.0.0.1/33")
+    check not validateIpv4("10.0.0.1/+8")
+    check not validateIpv4("10.0.0.1/08")
+    check not validateIpv4("2001:db8::1")
+
+suite "IPv6 parsing and validation":
+  test "valid IPv6 addresses":
+    check validateIpv6("::1")
+    check validateIpv6("2001:db8::1")
+    check validateIpv6("2001:db8::/32")
+    check validateIpv6("::ffff:192.0.2.1")
+
+  test "invalid IPv6 addresses":
+    check not validateIpv6("1:2:3:4::5:6:7:8")
+    check not validateIpv6("2001:db8::1/129")
+    check not validateIpv6("2001:db8::1/+64")
+    check not validateIpv6("2001:db8::1/064")
+    check not validateIpv6("2001::db8::1")
+
+  test "cidrNetworkAddr supports IPv6":
+    check cidrNetworkAddr("192.168.1.5/24") == "192.168.1.0"
+    check cidrNetworkAddr("2001:db8::/32") == "2001:db8::"
 
 suite "CIDR normalization":
   test "already normalized":

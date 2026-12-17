@@ -13,7 +13,7 @@
 import std/[strutils, tables]
 import ./types
 
-const sysctlKeyChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '.'}
+const sysctlKeyChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.'}
 
 proc isValidSysctlKey*(key: string): bool =
   ## Validate that a sysctl key contains only safe characters.

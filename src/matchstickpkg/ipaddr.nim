@@ -18,6 +18,16 @@ type
     addr6*: Ipv6Addr
     prefix*: int  ## 0-128
 
+proc parseStrictDec(s: string): int =
+  ## Parse a non-negative base-10 integer consisting strictly of ASCII digits.
+  ## Rejects leading signs (+ / -) and Nim underscore separators (e.g. "1_0").
+  if s.len == 0:
+    raise newException(ValueError, "empty integer")
+  for c in s:
+    if c notin {'0'..'9'}:
+      raise newException(ValueError, "invalid digit in '" & s & "'")
+  result = parseInt(s)
+
 # ---------------------------------------------------------------------------
 # IPv4
 # ---------------------------------------------------------------------------
@@ -33,8 +43,8 @@ proc parseIpv4*(s: string): Ipv4Addr =
       raise newException(ValueError, "invalid IPv4: empty octet in " & s)
     # Reject leading zeros to prevent octal ambiguity (e.g. "010" != "10")
     if p.len > 1 and p[0] == '0':
-      raise newException(ValueError, "invalid IPv4 octet: leading zero in '" & p & "' (use " & $parseInt(p) & " instead)")
-    let octet = parseInt(p)
+      raise newException(ValueError, "invalid IPv4 octet: leading zero in '" & p & "'")
+    let octet = parseStrictDec(p)
     if octet < 0 or octet > 255:
       raise newException(ValueError, "invalid IPv4 octet: " & p)
     val = val or (uint32(octet) shl uint32((3 - i) * 8))
@@ -65,12 +75,29 @@ proc parseCidrV4*(s: string): CidrV4 =
   if parts.len != 2:
     raise newException(ValueError, "invalid CIDR: " & s)
   let ip = parseIpv4(parts[0])
-  let prefix = parseInt(parts[1])
+  if parts[1].len > 1 and parts[1][0] == '0':
+    raise newException(ValueError, "invalid CIDR prefix: leading zero in '" & parts[1] & "'")
+  let prefix = parseStrictDec(parts[1])
   if prefix < 0 or prefix > 32:
     raise newException(ValueError, "invalid CIDR prefix: " & $prefix)
   # Normalize: apply mask to get true network address
   let network = Ipv4Addr(uint32(ip) and maskV4(prefix))
   CidrV4(addr4: network, prefix: prefix)
+
+proc validateIpv4*(s: string): bool =
+  ## Validate an IPv4 address or CIDR string is structurally correct.
+  if '/' in s:
+    try:
+      discard parseCidrV4(s)
+      return true
+    except ValueError:
+      return false
+  else:
+    try:
+      discard parseIpv4(s)
+      return true
+    except ValueError:
+      return false
 
 proc `$`*(cidr: CidrV4): string =
   $cidr.addr4 & "/" & $cidr.prefix
@@ -98,11 +125,16 @@ proc parseIpv6*(s: string): Ipv6Addr =
 
   var groups: seq[uint16]
 
-  proc parseGroups(segment: string): seq[uint16] =
+  proc parseGroups(segment: string, allowTrailingV4: bool): seq[uint16] =
     if segment == "":
       return @[]
     let fields = segment.split(':')
-    for f in fields:
+    for idx, f in fields:
+      if allowTrailingV4 and idx == fields.len - 1 and '.' in f:
+        let v4 = uint32(parseIpv4(f))
+        result.add uint16((v4 shr 16) and 0xFFFF'u32)
+        result.add uint16(v4 and 0xFFFF'u32)
+        continue
       if f.len == 0 or f.len > 4:
         raise newException(ValueError, "invalid IPv6 group '" & f & "' in " & s)
       for c in f:
@@ -112,15 +144,15 @@ proc parseIpv6*(s: string): Ipv6Addr =
 
   if parts.len == 1:
     # No :: abbreviation -- must have exactly 8 groups
-    groups = parseGroups(parts[0])
+    groups = parseGroups(parts[0], allowTrailingV4 = true)
     if groups.len != 8:
       raise newException(ValueError, "invalid IPv6: expected 8 groups, got " & $groups.len & " in " & s)
   else:
-    let left = parseGroups(parts[0])
-    let right = parseGroups(parts[1])
+    let left = parseGroups(parts[0], allowTrailingV4 = false)
+    let right = parseGroups(parts[1], allowTrailingV4 = true)
     let missing = 8 - left.len - right.len
-    if missing < 0:
-      raise newException(ValueError, "invalid IPv6: too many groups in " & s)
+    if missing <= 0:
+      raise newException(ValueError, "invalid IPv6: too many groups with '::' in " & s)
     groups = left
     for _ in 0 ..< missing:
       groups.add 0'u16
@@ -147,8 +179,9 @@ proc validateIpv6*(s: string): bool =
     let parts = s.split('/')
     if parts.len != 2: return false
     addrPart = parts[0]
+    if parts[1].len > 1 and parts[1][0] == '0': return false
     try:
-      let prefix = parseInt(parts[1])
+      let prefix = parseStrictDec(parts[1])
       if prefix < 0 or prefix > 128: return false
     except ValueError:
       return false
@@ -185,14 +218,17 @@ proc cidrNetworkAddr*(s: string): string =
         return $parseCidrV4(s).addr4
       except ValueError:
         return s.split('/')[0]
+    return s.split('/')[0]
   return s
 
 proc cidrPrefixLen*(s: string): int =
   ## Extract the prefix length from a CIDR string.
   ## "192.168.0.0/24" → 24
   if '/' in s:
+    let parts = s.split('/')
+    if parts.len != 2: return -1
     try:
-      return parseInt(s.split('/')[1])
+      return parseStrictDec(parts[1])
     except ValueError:
       return -1
   return -1

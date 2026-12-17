@@ -21,6 +21,30 @@ proc escapeLuaString(s: string): string =
     of '\0': discard  # strip null bytes
     else:    result.add c
 
+const luaKeywords = [
+  "and", "break", "do", "else", "elseif", "end", "false", "for",
+  "function", "goto", "if", "in", "local", "nil", "not", "or",
+  "repeat", "return", "then", "true", "until", "while", "fw", "util", "self"
+]
+
+proc sanitizeLuaIdent(s: string, prefix = "id_"): string =
+  result = newStringOfCap(s.len)
+  for c in s:
+    if c in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+      result.add c
+    else:
+      result.add '_'
+  if result.len == 0 or result[0] in {'0'..'9'} or result in luaKeywords:
+    result = prefix & result
+
+proc uniqueName(base: string, used: var HashSet[string]): string =
+  result = base
+  var n = 2
+  while result in used:
+    result = base & "_" & $n
+    inc n
+  used.incl result
+
 type
   UfwAction = enum
     ufwAllow, ufwDeny, ufwReject, ufwLimit
@@ -110,7 +134,7 @@ proc parseUfwLine(line: string): Option[UfwRule] =
       rule.direction = if rule.direction == ufwRoute: ufwRoute else: ufwIn
       pos += 1
     of "out":
-      rule.direction = ufwOut
+      rule.direction = if rule.direction == ufwRoute: ufwRoute else: ufwOut
       pos += 1
     of "on":
       pos += 1
@@ -227,11 +251,20 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
   w.line "-- Services"
   w.line "---------------------------------------------------------------------------"
   for pp, name in svcMap:
-    let port = pp.port.replace(":", "-")  # UFW uses ":" for ranges, nftables uses "-"
-    if pp.proto != "":
-      w.line "local " & name & " = fw:service(\"" & escapeLuaString(name) & "\", \"" & escapeLuaString(pp.proto) & "\", \"" & escapeLuaString(port) & "\")"
+    let rawPorts = pp.port.split(',').mapIt(it.strip().replace(":", "-")).filterIt(it.len > 0)
+    let protos = if pp.proto != "": @[pp.proto] else: @["tcp", "udp"]
+    if rawPorts.len > 1:
+      var pairs: seq[string]
+      for proto in protos:
+        for p in rawPorts:
+          pairs.add "{ \"" & escapeLuaString(proto) & "\", \"" & escapeLuaString(p) & "\" }"
+      w.line "local " & name & " = fw:service(\"" & escapeLuaString(name) & "\", { " & pairs.join(", ") & " })"
     else:
-      w.line "local " & name & " = fw:service(\"" & escapeLuaString(name) & "\", {\"tcp\", \"udp\"}, \"" & escapeLuaString(port) & "\")"
+      let port = if rawPorts.len == 1: rawPorts[0] else: pp.port.replace(":", "-")
+      if pp.proto != "":
+        w.line "local " & name & " = fw:service(\"" & escapeLuaString(name) & "\", \"" & escapeLuaString(pp.proto) & "\", \"" & escapeLuaString(port) & "\")"
+      else:
+        w.line "local " & name & " = fw:service(\"" & escapeLuaString(name) & "\", {\"tcp\", \"udp\"}, \"" & escapeLuaString(port) & "\")"
   w.emptyLine()
 
   # Emit zones
@@ -242,18 +275,22 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
 
   # Zone naming
   var zoneNames: OrderedTable[string, string]
+  var usedZoneNames: HashSet[string]
+  usedZoneNames.incl "fw"
   if ifaces.len == 0:
     # No interface-specific rules, create a default
     zoneNames["eth0"] = "net"
+    usedZoneNames.incl "net"
     w.line "local net = fw:zone(\"net\", \"eth0\")  -- TODO: adjust interface"
   else:
     for iface in ifaces:
-      let zn = case iface
+      let baseZn = case iface
         of "eth0": "net"
         of "eth1": "lan"
         of "wlan0": "wifi"
         of "docker0": "docker"
-        else: iface.replace("-", "_").replace("+", "")
+        else: sanitizeLuaIdent(iface.replace("+", ""), "z_")
+      let zn = uniqueName(baseZn, usedZoneNames)
       zoneNames[iface] = zn
       w.line "local " & zn & " = fw:zone(\"" & escapeLuaString(zn) & "\", \"" & escapeLuaString(iface) & "\")"
 
@@ -264,20 +301,29 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
 
   # Emit hosts for single IP sources
   var hostNames: OrderedTable[string, string]
+  var subnetNames: OrderedTable[string, string]
   var subnetAddrs: seq[string]
   var usedHostNames: HashSet[string]
+  for z in usedZoneNames: usedHostNames.incl z
 
   for srcAddr in sourceAddrs:
     if "/" in srcAddr:
       subnetAddrs.add srcAddr
     else:
-      let octets = srcAddr.split(".")
-      var name = "host_" & octets[^1]
-      # Disambiguate if same last octet from different subnets
-      if name in usedHostNames:
-        name = "host_" & octets[^2] & "_" & octets[^1]
+      var baseName: string
+      if ':' in srcAddr:
+        let groups = srcAddr.split(":").filterIt(it.len > 0)
+        let tail = if groups.len > 0: groups[^1] else: "v6"
+        baseName = sanitizeLuaIdent("host6_" & tail, "host6_")
+      else:
+        let octets = srcAddr.split(".")
+        if octets.len >= 2:
+          let cand = "host_" & octets[^1]
+          baseName = if cand in usedHostNames: "host_" & octets[^2] & "_" & octets[^1] else: cand
+        else:
+          baseName = sanitizeLuaIdent("host_" & srcAddr, "host_")
+      let name = uniqueName(baseName, usedHostNames)
       hostNames[srcAddr] = name
-      usedHostNames.incl name
 
   if hostNames.len > 0 or subnetAddrs.len > 0:
     w.line "---------------------------------------------------------------------------"
@@ -288,23 +334,45 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
     w.emptyLine()
 
   # Emit IP lists for subnets
+  var usedSubnetNames: HashSet[string]
   if subnetAddrs.len > 0:
     w.line "---------------------------------------------------------------------------"
     w.line "-- IP lists (for subnet-based source filtering)"
     w.line "---------------------------------------------------------------------------"
     for a in subnetAddrs:
-      let octets = a.split("/")[0].split(".")
-      let name = "net_" & octets[0] & "_" & octets[1]
-      hostNames[a] = name  # reuse hostNames for lookup
-      w.line "fw:iplist(\"" & escapeLuaString(name) & "\", { type = \"ipv4\", flags = \"interval\", elements = { \"" & escapeLuaString(a) & "\" } })"
+      let ipPart = a.split("/")[0]
+      let isV6 = ':' in ipPart
+      let ipType = if isV6: "ipv6" else: "ipv4"
+      var baseName: string
+      if isV6:
+        let groups = ipPart.split(":").filterIt(it.len > 0)
+        let head = if groups.len >= 2: groups[0] & "_" & groups[1]
+                   elif groups.len == 1: groups[0]
+                   else: "any"
+        baseName = sanitizeLuaIdent("net6_" & head, "net6_")
+      else:
+        let octets = ipPart.split(".")
+        if octets.len >= 2:
+          baseName = sanitizeLuaIdent("net_" & octets[0] & "_" & octets[1], "net_")
+        else:
+          baseName = sanitizeLuaIdent("net_" & ipPart, "net_")
+      let name = uniqueName(baseName, usedSubnetNames)
+      subnetNames[a] = name
+      w.line "fw:iplist(\"" & escapeLuaString(name) & "\", { type = \"" & ipType & "\", flags = \"interval\", elements = { \"" & escapeLuaString(a) & "\" } })"
     w.emptyLine()
 
   # Emit policies
   w.line "---------------------------------------------------------------------------"
   w.line "-- Policies"
   w.line "---------------------------------------------------------------------------"
-  let inPol = inputPolicy.toLowerAscii.strip(chars = {'"', '\''})
-  let outPol = outputPolicy.toLowerAscii.strip(chars = {'"', '\''})
+  proc normalizePolicy(p: string): string =
+    let s = p.toLowerAscii.strip(chars = {'"', '\''})
+    case s
+    of "accept", "allow": "accept"
+    of "reject": "reject"
+    else: "drop"
+  let inPol = normalizePolicy(inputPolicy)
+  let outPol = normalizePolicy(outputPolicy)
   w.line "fw:policy(\"*\", self, \"" & inPol & "\", { log = true })"
   w.line "fw:policy(self, \"*\", \"" & outPol & "\")"
   w.line "fw:policy(\"*\", \"*\", \"drop\")"
@@ -327,11 +395,16 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
       of ufwReject: "reject"
       of ufwLimit: "accept"
 
+    let isSubnetSrc = r.fromAddr != "" and r.fromAddr in subnetNames
+    let saddrListField = if isSubnetSrc: "saddr_list = \"" & escapeLuaString(subnetNames[r.fromAddr]) & "\"" else: ""
+
     # Determine source expression
     var src: string
     if r.fromAddr != "":
       if r.fromAddr in hostNames:
         src = hostNames[r.fromAddr]
+      elif isSubnetSrc:
+        src = "\"*\""
       else:
         src = "\"*\"  --[[ from " & r.fromAddr & " ]]"
     elif r.direction == ufwOut:
@@ -354,7 +427,10 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
     # Determine service/port
     if r.port == "" and r.proto == "":
       # Bare rule
-      w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\")" & commentStr
+      if isSubnetSrc:
+        w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", { " & saddrListField & " })" & commentStr
+      else:
+        w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\")" & commentStr
     else:
       let pp: PortProto = (r.port, r.proto)
       if pp in svcMap:
@@ -362,15 +438,21 @@ proc generateLua*(rules: seq[UfwRule], inputPolicy, outputPolicy: string): strin
         if r.action == ufwLimit:
           w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", {"
           w.line "  service = " & svcName & ","
+          if isSubnetSrc:
+            w.line "  " & saddrListField & ","
           w.line "  rate = util:rate(\"6/minute\", { burst = 6 }),"
           w.line "})" & commentStr
-        elif r.fromAddr != "" and "/" in r.fromAddr and r.fromAddr in hostNames:
+        elif isSubnetSrc:
           # Subnet source needs saddr_list
-          w.line "fw:rule(\"*\", " & dst & ", \"" & action & "\", { service = " & svcName & ", saddr_list = \"" & escapeLuaString(hostNames[r.fromAddr]) & "\" })" & commentStr
+          w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", { service = " & svcName & ", " & saddrListField & " })" & commentStr
         else:
           w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", " & svcName & ")" & commentStr
       else:
-        w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", { proto = \"" & escapeLuaString(r.proto) & "\", port = \"" & escapeLuaString(r.port.replace(":", "-")) & "\" })" & commentStr
+        var opts: seq[string]
+        if r.proto != "": opts.add "proto = \"" & escapeLuaString(r.proto) & "\""
+        if r.port != "": opts.add "port = \"" & escapeLuaString(r.port.replace(":", "-")) & "\""
+        if isSubnetSrc: opts.add saddrListField
+        w.line "fw:rule(" & src & ", " & dst & ", \"" & action & "\", { " & opts.join(", ") & " })" & commentStr
 
   w.emptyLine()
   return w.result

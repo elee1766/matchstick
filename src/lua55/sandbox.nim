@@ -49,9 +49,10 @@ proc runConfig*(configFile: string,
   let state = newFirewallState()
   setupLuaVM(L, state, configFile)
 
-  # Load the file. luaL_loadfile does NOT use longjmp on failure —
-  # it returns an error status and pushes the message onto the stack.
-  var status = luaL_loadfile(L, configFile.cstring)
+  # Load the file as text-only ("t") to reject precompiled Lua bytecode.
+  # luaL_loadfilex does NOT use longjmp on failure — it returns an error
+  # status and pushes the message onto the stack.
+  var status = luaL_loadfilex(L, configFile.cstring, "t")
   if status != LUA_OK:
     let msg = if lua_type(L, -1) == LUA_TSTRING: $lua_tostring(L, -1)
               else: "failed to load " & configFile
@@ -93,7 +94,8 @@ proc runString*(code: string, sourceName: string = "input",
   let state = newFirewallState()
   setupLuaVM(L, state, sourceName)
 
-  var status = luaL_loadstring(L, code.cstring)
+  let chunkName = "@" & sourceName
+  var status = luaL_loadbufferx(L, code.cstring, csize_t(code.len), chunkName.cstring, "t")
   if status != LUA_OK:
     let msg = if lua_type(L, -1) == LUA_TSTRING: $lua_tostring(L, -1)
               else: "failed to load config"

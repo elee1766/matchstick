@@ -40,10 +40,18 @@ proc isSafeNftToken(s: string): bool =
     if c notin nftTokenChars: return false
   true
 
+proc isAllDigits(s: string): bool =
+  if s.len == 0: return false
+  for c in s:
+    if c notin {'0'..'9'}: return false
+  true
+
 proc isPortOrRange(s: string): bool =
   if s.len == 0: return false
   let parts = s.split('-')
   if parts.len notin 1..2: return false
+  if not isAllDigits(parts[0]): return false
+  if parts.len == 2 and not isAllDigits(parts[1]): return false
   try:
     let lo = parseInt(parts[0])
     let hi = if parts.len == 2: parseInt(parts[1]) else: lo
@@ -73,9 +81,20 @@ proc isValidIdentifier(s: string, maxLen: int): bool =
       return false
   return true
 
-proc checkIpv6Addr(msgs: var seq[ValidationMsg], value, ctx: string, line: int) =
-  if value != "" and isIpv6(value) and not validateIpv6(value):
-    msgs.addError(ctx & ": invalid IPv6 address \"" & value & "\"", line)
+proc isValidIfaceName(s: string): bool =
+  if s.len == 0 or s.len > 15: return false
+  for c in s:
+    if c notin {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.', '+', '*'}:
+      return false
+  return true
+
+proc checkIpAddr(msgs: var seq[ValidationMsg], value, ctx: string, line: int) =
+  if value == "": return
+  if isIpv6(value):
+    if not validateIpv6(value):
+      msgs.addError(ctx & ": invalid IPv6 address \"" & value & "\"", line)
+  elif not validateIpv4(value):
+    msgs.addError(ctx & ": invalid IP address \"" & value & "\"", line)
 
 proc validateStructure(msgs: var seq[ValidationMsg], state: FirewallState) =
   ## Structural checks: zones, interfaces, DHCP, redirects, connlimit.
@@ -91,11 +110,11 @@ proc validateStructure(msgs: var seq[ValidationMsg], state: FirewallState) =
     if not isValidIdentifier(name, 64):
       msgs.addError("zone name \"" & name & "\" is invalid (must be 1-64 chars, alphanumeric/hyphen/underscore/dot)", zone.line)
     for iface in zone.interfaces:
-      if not isValidIdentifier(iface, 15):
+      if not isValidIfaceName(iface):
         msgs.addError("interface \"" & iface & "\" in zone \"" & name &
-             "\" is invalid (must be 1-15 chars, alphanumeric/hyphen/underscore/dot)", zone.line)
+             "\" is invalid (must be 1-15 chars, alphanumeric/hyphen/underscore/dot/wildcard)", zone.line)
     for name2, zone2 in state.zones:
-      if name == name2: continue
+      if name >= name2: continue
       for iface in zone.interfaces:
         if iface in zone2.interfaces:
           msgs.addError("interface \"" & iface & "\" is in both zone \"" & name &
@@ -116,6 +135,21 @@ proc validateStructure(msgs: var seq[ValidationMsg], state: FirewallState) =
       msgs.addError("rule references unknown iplist (saddr_list) \"" & rule.saddrList & "\"", rule.line)
     if rule.daddrList != "" and rule.daddrList notin state.ipLists:
       msgs.addError("rule references unknown iplist (daddr_list) \"" & rule.daddrList & "\"", rule.line)
+    if rule.rate.isSome:
+      let rl = rule.rate.get
+      let parsed = parseRateSpec(rl.rate)
+      if not parsed.ok:
+        msgs.addError("rule has invalid rate \"" & rl.rate & "\" (expected e.g. \"5/minute\")", rule.line)
+      if rl.burst < 0:
+        msgs.addError("rule has negative rate burst: " & $rl.burst, rule.line)
+      if rl.name != "" and not isSafeNftName(rl.name):
+        msgs.addError("rule has invalid rate limit name \"" & rl.name & "\"", rule.line)
+
+  for dnat in state.dnatRules:
+    if dnat.iface == nil:
+      msgs.addError("fw:dnat: missing iface", dnat.line)
+    elif dnat.iface.interfaces.len == 0:
+      msgs.addError("fw:dnat: zone \"" & dnat.iface.name & "\" has no interfaces", dnat.line)
 
   for redir in state.redirectRules:
     if redir.iface == nil:
@@ -126,6 +160,9 @@ proc validateStructure(msgs: var seq[ValidationMsg], state: FirewallState) =
       msgs.addError("fw:redirect: dest_port out of range (1-65535): " & $redir.destPort, redir.line)
     if redir.proto.len == 0:
       msgs.addError("fw:redirect: missing proto", redir.line)
+
+  if not parseRateSpec(state.config.logRate).ok:
+    msgs.addError("fw:config: invalid log_rate \"" & state.config.logRate & "\" (expected e.g. \"5/minute burst 5\")", 0)
 
 proc validateProtos(msgs: var seq[ValidationMsg], state: FirewallState) =
   ## Protocol, port, and token validity for services, rules, NAT, iplists.
@@ -167,7 +204,7 @@ proc validateProtos(msgs: var seq[ValidationMsg], state: FirewallState) =
   for dnat in state.dnatRules:
     if dnat.daddr != "" and not isSafeNftToken(dnat.daddr):
       msgs.addError("fw:dnat: invalid daddr \"" & dnat.daddr & "\"", dnat.line)
-    if dnat.dest != "" and not isSafeNftToken(dnat.dest):
+    if dnat.dest == "" or not isSafeNftToken(dnat.dest):
       msgs.addError("fw:dnat: invalid dest \"" & dnat.dest & "\"", dnat.line)
     if dnat.destPort < 0 or dnat.destPort > 65535:
       msgs.addError("fw:dnat: dest_port out of range (1-65535): " & $dnat.destPort, dnat.line)
@@ -176,6 +213,13 @@ proc validateProtos(msgs: var seq[ValidationMsg], state: FirewallState) =
         msgs.addError("fw:dnat: unknown protocol \"" & proto & "\"", dnat.line)
       validateTransportPorts(msgs, "fw:dnat", proto, dnat.port, dnat.line)
       validateIcmpTypes(msgs, "fw:dnat", proto, dnat.port, dnat.line)
+
+  for exc in state.chainExceptions:
+    for proto in exc.proto:
+      if proto notin validProtos:
+        msgs.addError("fw:exception: unknown protocol \"" & proto & "\"", exc.line)
+      validateTransportPorts(msgs, "fw:exception", proto, exc.port, exc.line)
+      validateIcmpTypes(msgs, "fw:exception", proto, exc.port, exc.line)
 
   for snat in state.snatRules:
     for (field, value) in [("from", snat.fromNet), ("daddr", snat.daddr), ("oif", snat.oif), ("addr", snat.addr4)]:
@@ -196,12 +240,16 @@ proc validateProtos(msgs: var seq[ValidationMsg], state: FirewallState) =
       validateTransportPorts(msgs, "fw:redirect", proto, redir.port, redir.line)
 
 proc validateAddresses(msgs: var seq[ValidationMsg], state: FirewallState) =
-  ## IPv6 validation and match-all CIDR warnings.
+  ## IPv4/IPv6 address validation, mixed-family detection, and match-all CIDR warnings.
   for name, ipl in state.ipLists:
     if ipl.ipType == "ipv6":
       for elem in ipl.elements:
         if not validateIpv6(elem):
           msgs.addError("iplist \"" & name & "\": invalid IPv6 address/CIDR \"" & elem & "\"", ipl.line)
+    elif ipl.ipType == "ipv4":
+      for elem in ipl.elements:
+        if not validateIpv4(elem):
+          msgs.addError("iplist \"" & name & "\": invalid IPv4 address/CIDR \"" & elem & "\"", ipl.line)
     for elem in ipl.elements:
       if elem == "0.0.0.0/0" or elem == "::/0":
         msgs.add ValidationMsg(severity: svWarning,
@@ -209,11 +257,15 @@ proc validateAddresses(msgs: var seq[ValidationMsg], state: FirewallState) =
                "\" — this matches ALL traffic", line: ipl.line)
 
   for name, host in state.hosts:
-    msgs.checkIpv6Addr(host.addr4, "host \"" & name & "\"", host.line)
+    msgs.checkIpAddr(host.addr4, "host \"" & name & "\"", host.line)
 
   for dnat in state.dnatRules:
-    msgs.checkIpv6Addr(dnat.daddr, "fw:dnat daddr", dnat.line)
-    msgs.checkIpv6Addr(dnat.dest, "fw:dnat dest", dnat.line)
+    msgs.checkIpAddr(dnat.daddr, "fw:dnat daddr", dnat.line)
+    msgs.checkIpAddr(dnat.dest, "fw:dnat dest", dnat.line)
+    if dnat.daddr != "" and dnat.dest != "":
+      if isIpv6(dnat.daddr) != isIpv6(dnat.dest):
+        msgs.addError("fw:dnat: cannot mix IPv4 and IPv6 between daddr \"" & dnat.daddr &
+          "\" and dest \"" & dnat.dest & "\"", dnat.line)
     if dnat.daddr == "":
       msgs.add ValidationMsg(severity: svWarning,
         msg: "fw:dnat to " & dnat.dest & " has no 'daddr' restriction — " &
@@ -221,18 +273,41 @@ proc validateAddresses(msgs: var seq[ValidationMsg], state: FirewallState) =
         line: dnat.line)
 
   for snat in state.snatRules:
-    msgs.checkIpv6Addr(snat.fromNet, "fw:snat from", snat.line)
+    msgs.checkIpAddr(snat.fromNet, "fw:snat from", snat.line)
+    msgs.checkIpAddr(snat.daddr, "fw:snat daddr", snat.line)
+    msgs.checkIpAddr(snat.addr4, "fw:snat addr", snat.line)
+    if snat.fromNet != "" and snat.addr4 != "" and isIpv6(snat.fromNet) != isIpv6(snat.addr4):
+      msgs.addError("fw:snat: cannot mix IPv4 and IPv6 between from \"" & snat.fromNet &
+        "\" and addr \"" & snat.addr4 & "\"", snat.line)
+    if snat.fromNet != "" and snat.daddr != "" and isIpv6(snat.fromNet) != isIpv6(snat.daddr):
+      msgs.addError("fw:snat: cannot mix IPv4 and IPv6 between from \"" & snat.fromNet &
+        "\" and daddr \"" & snat.daddr & "\"", snat.line)
     if snat.fromNet == "0.0.0.0/0" or snat.fromNet == "::/0":
       msgs.add ValidationMsg(severity: svWarning,
         msg: "fw:snat uses match-all CIDR \"" & snat.fromNet &
              "\" as source — this matches ALL traffic", line: snat.line)
 
   for rule in state.rules:
-    msgs.checkIpv6Addr(rule.daddrRaw, "rule daddr", rule.line)
+    msgs.checkIpAddr(rule.daddrRaw, "rule daddr", rule.line)
     if rule.daddrRaw in ["0.0.0.0/0", "::/0"]:
       msgs.add ValidationMsg(severity: svWarning,
         msg: "rule uses match-all CIDR \"" & rule.daddrRaw &
              "\" as daddr — this matches ALL traffic", line: rule.line)
+    var hasV4, hasV6 = false
+    if rule.saddrList != "" and rule.saddrList in state.ipLists:
+      if state.ipLists[rule.saddrList].ipType == "ipv4": hasV4 = true
+      elif state.ipLists[rule.saddrList].ipType == "ipv6": hasV6 = true
+    if rule.daddrList != "" and rule.daddrList in state.ipLists:
+      if state.ipLists[rule.daddrList].ipType == "ipv4": hasV4 = true
+      elif state.ipLists[rule.daddrList].ipType == "ipv6": hasV6 = true
+    if rule.src.host.isSome and rule.src.host.get.addr4 != "":
+      if isIpv6(rule.src.host.get.addr4): hasV6 = true else: hasV4 = true
+    if rule.dst.host.isSome and rule.dst.host.get.addr4 != "":
+      if isIpv6(rule.dst.host.get.addr4): hasV6 = true else: hasV4 = true
+    if rule.daddrRaw != "":
+      if isIpv6(rule.daddrRaw): hasV6 = true else: hasV4 = true
+    if hasV4 and hasV6:
+      msgs.addError("rule mixes IPv4 and IPv6 address criteria", rule.line)
 
 proc validateDnatForwarding(msgs: var seq[ValidationMsg], state: FirewallState) =
   ## Check DNAT rules have corresponding forward ACCEPT rules.
@@ -276,6 +351,7 @@ proc portRangesOverlap(a, b: string): bool =
   try:
     let aParts = a.split('-')
     let bParts = b.split('-')
+    if aParts.len notin 1..2 or bParts.len notin 1..2: return false
     let aLo = parseInt(aParts[0])
     let aHi = if aParts.len == 2: parseInt(aParts[1]) else: aLo
     let bLo = parseInt(bParts[0])
@@ -318,6 +394,8 @@ proc validateShadows(msgs: var seq[ValidationMsg], state: FirewallState) =
         let earlier = rules[i]
         let later = rules[j]
 
+        if earlier.rate.isSome or earlier.connLimit > 0: continue
+        if earlier.macAddr != "" and later.macAddr != earlier.macAddr: continue
         if earlier.saddrList != "" and later.saddrList != earlier.saddrList: continue
         if later.saddrList != "" and earlier.saddrList != later.saddrList: continue
         if earlier.daddrList != later.daddrList: continue

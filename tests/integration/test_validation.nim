@@ -473,3 +473,179 @@ suite "Sysctl overrides":
       })
     """)
     check exitCode == 0
+
+  test "fw:sysctl table rejects invalid value types":
+    let (output, exitCode) = checkLua("""
+      local self = fw:zone("fw")
+      fw:sysctl({ ["net.ipv4.tcp_syncookies"] = true })
+    """)
+    check exitCode == 1
+
+  test "fw:sysctl accepts hyphenated interface names":
+    let (output, exitCode) = checkLua("""
+      local self = fw:zone("fw")
+      fw:sysctl("net.ipv4.conf.wg-0.rp_filter", "0")
+    """)
+    check exitCode == 0
+
+suite "Audit regression checks":
+  test "binary Lua bytecode is rejected":
+    let tmpFile = getTempDir() / "matchstick_bytecode.lua"
+    writeFile(tmpFile, "\x1bLua\x55\x00\x19\x93\r\n\x1a\n")
+    let (output, exitCode) = execCmdEx(matchstickBin & " check " & quoteShell(tmpFile) & " 2>&1")
+    removeFile(tmpFile)
+    check exitCode == 1
+    check "binary" in output
+
+  test "invalid IPv4 addresses and mismatched iplist rejected":
+    let (out1, ec1) = checkLua("""
+      local self = fw:zone("fw")
+      local lan = fw:zone("lan", "eth0")
+      fw:host("bad", { zone = lan, addr = "999.0.0.1" })
+    """)
+    check ec1 == 1
+    check "invalid IP" in out1
+
+    let (out2, ec2) = checkLua("""
+      local self = fw:zone("fw")
+      fw:iplist("v4only", { type = "ipv4", elements = { "2001:db8::1" } })
+    """)
+    check ec2 == 1
+    check "invalid IPv4" in out2
+
+  test "mixed IPv4 and IPv6 rule rejected":
+    let (output, exitCode) = checkLua("""
+      local self = fw:zone("fw")
+      local lan = fw:zone("lan", "eth0")
+      local h4 = fw:host("h4", { zone = lan, addr = "10.0.0.1" })
+      local h6 = fw:host("h6", { zone = lan, addr = "2001:db8::1" })
+      fw:rule(h4, h6, "accept", { proto = "tcp", port = 80 })
+    """)
+    check exitCode == 1
+    check "mixes IPv4 and IPv6" in output
+
+  test "wildcard rejected in host, dnat, redirect":
+    check checkLua("""
+      fw:zone("fw")
+      fw:host("h", { zone = "*", addr = "10.0.0.1" })
+    """).exitCode == 1
+    check checkLua("""
+      fw:zone("fw")
+      fw:dnat({ iface = "*", proto = "tcp", port = 80, dest = "10.0.0.1" })
+    """).exitCode == 1
+    check checkLua("""
+      fw:zone("fw")
+      fw:redirect({ iface = "*", proto = "tcp", port = 80, dest_port = 3128 })
+    """).exitCode == 1
+
+  test "fw:zone validates interface arrays":
+    let (output, exitCode) = checkLua("""
+      fw:zone("fw")
+      fw:zone("lan", { "eth0", "bad;iface" })
+    """)
+    check exitCode == 1
+
+  test "fw:laundry preserves earlier settings across calls":
+    let tmpFile = getTempDir() / "matchstick_laundry.lua"
+    writeFile(tmpFile, """
+      fw:zone("fw")
+      fw:zone("wan", "eth0")
+      fw:laundry({ rpfilter = false })
+      fw:laundry({ broadcast_drop = false })
+    """)
+    let (output, exitCode) = execCmdEx(matchstickBin & " render " & quoteShell(tmpFile) & " 2>/dev/null")
+    removeFile(tmpFile)
+    check exitCode == 0
+    check "chain rpfilter" notin output
+    check "fib daddr type broadcast" notin output
+
+  test "fw:include supports >8 sibling files, subdir+sibling, globs, and rejects cycles":
+    let incDir = getTempDir() / "matchstick_inc_test"
+    createDir(incDir / "sub")
+    defer: removeDir(incDir)
+    for i in 1..10:
+      writeFile(incDir / ("s" & $i & ".lua"), "fw:service(\"svc" & $i & "\", \"tcp\", " & $(1000 + i) & ")\n")
+    writeFile(incDir / "sub" / "a.bar.lua", "fw:service(\"subsvc\", \"tcp\", 2001)\n")
+    writeFile(incDir / "sub" / "ignored.lu", "error('should not match *.lua')\n")
+    writeFile(incDir / "main.lua", """
+      local self = fw:zone("fw")
+      local wan = fw:zone("wan", "eth0")
+      fw:include("sub/*.lua")
+      fw:include("s1.lua")
+      fw:include("s2.lua")
+      fw:include("s3.lua")
+      fw:include("s4.lua")
+      fw:include("s5.lua")
+      fw:include("s6.lua")
+      fw:include("s7.lua")
+      fw:include("s8.lua")
+      fw:include("s9.lua")
+      fw:include("s10.lua")
+      fw:policy(wan, self, "drop")
+      fw:rule(wan, self, "accept", "subsvc")
+      fw:rule(wan, self, "accept", "svc10")
+    """)
+    let (outOk, ecOk) = execCmdEx(matchstickBin & " render " & quoteShell(incDir / "main.lua") & " 2>&1")
+    check ecOk == 0
+    check "tcp dport 2001 accept" in outOk
+    check "tcp dport 1010 accept" in outOk
+
+    # Circular include must fail cleanly
+    writeFile(incDir / "cyc_a.lua", "fw:include(\"cyc_b.lua\")\n")
+    writeFile(incDir / "cyc_b.lua", "fw:include(\"cyc_a.lua\")\n")
+    let (outCyc, ecCyc) = execCmdEx(matchstickBin & " check " & quoteShell(incDir / "cyc_a.lua") & " 2>&1")
+    check ecCyc == 1
+    check "circular include" in outCyc
+
+  test "hyphenated ICMP type, portless proto, IPv6 host, rule.log, wildcard output/forward":
+    let tmpFile = getTempDir() / "matchstick_rules_reg.lua"
+    writeFile(tmpFile, """
+      local self = fw:zone("fw")
+      local wan = fw:zone("wan", "eth0")
+      local lan = fw:zone("lan", "eth1")
+      local h6 = fw:host("h6", { zone = lan, addr = "2001:db8::10" })
+      fw:policy(wan, self, "drop")
+      fw:policy(lan, self, "drop")
+      fw:rule(wan, self, "accept", { proto = "icmp", port = "echo-request" })
+      fw:rule(wan, self, "accept", { proto = "udp", log = "UDP_IN " })
+      fw:rule(h6, self, "accept", { proto = "tcp", port = 22 })
+      fw:rule(self, "*", "accept", { proto = "tcp", port = 443 })
+      fw:rule(lan, "*", "accept", { proto = "tcp", port = 80 })
+      fw:rule("*", wan, "drop", { proto = "tcp", port = 25 })
+    """)
+    let (output, exitCode) = execCmdEx(matchstickBin & " render " & quoteShell(tmpFile) & " 2>&1")
+    removeFile(tmpFile)
+    check exitCode == 0
+    check "icmp type echo-request accept" in output
+    check "meta l4proto udp log prefix \"UDP_IN \" accept" in output
+    check "ip6 saddr 2001:db8::10 tcp dport 22 accept" in output
+    check "iifname eth1 tcp dport 80 accept" in output
+    check "oifname eth0 tcp dport 25 drop" in output
+    let outIdx = output.find("chain output {")
+    check outIdx >= 0
+    check output.find("tcp dport 443 accept", outIdx) > outIdx
+
+  test "import-ufw handles IPv6, comma ports, dotted ifaces, subnet bare/limit rules":
+    const ufwComplex = """
+ufw allow in on eth0.100 to any port 80,443 proto tcp
+ufw allow from 2001:db8::/32
+ufw allow from 2001:db8::1 to any port 22 proto tcp
+ufw limit from 10.10.0.0/16 to any port 22 proto tcp
+ufw route allow out on eth0.100
+"""
+    let tmpUfw = getTempDir() / "matchstick_ufw_complex.txt"
+    let tmpLua = getTempDir() / "matchstick_ufw_complex.lua"
+    writeFile(tmpUfw, ufwComplex)
+    let (luaOut, impEc) = execCmdEx(matchstickBin & " import-ufw < " & quoteShell(tmpUfw) & " 2>&1")
+    removeFile(tmpUfw)
+    check impEc == 0
+    writeFile(tmpLua, luaOut)
+    let (chkOut, chkEc) = execCmdEx(matchstickBin & " check " & quoteShell(tmpLua) & " 2>&1")
+    let (renOut, renEc) = execCmdEx(matchstickBin & " render " & quoteShell(tmpLua) & " 2>&1")
+    removeFile(tmpLua)
+    check chkEc == 0
+    check "ok:" in chkOut
+    check renEc == 0
+    check "2001:db8::/32" in renOut
+    check "2001:db8::1" in renOut
+    check "limit rate 6/minute burst 6 packets" in renOut

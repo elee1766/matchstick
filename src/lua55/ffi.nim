@@ -183,22 +183,39 @@ proc luaLimitedAlloc(ud: pointer, p: pointer, osize: csize_t, nsize: csize_t): p
   ## Custom Lua allocator that enforces a memory ceiling.
   ## Uses libc malloc/realloc/free directly (not Nim's GC-aware allocator)
   ## to avoid issues with Lua's longjmp-based error handling.
+  ## Note: per Lua's lua_Alloc contract, when p == nil, osize encodes the
+  ## Lua object type tag (not a previous byte size).
   let state = cast[ptr LuaAllocState](ud)
   if nsize == 0:
     # Free
     if p != nil:
-      state.allocated -= int(osize)
+      let freed = uint(osize)
+      if freed >= uint(state.allocated):
+        state.allocated = 0
+      else:
+        state.allocated -= int(freed)
       c_free(p)
     return nil
   else:
     # Alloc or realloc
-    let delta = int(nsize) - int(osize)
-    if state.allocated + delta > state.limit:
-      return nil  # refuse allocation, Lua will raise LUA_ERRMEM
+    let oldSize = if p == nil: 0'u else: uint(osize)
+    let newSize = uint(nsize)
+    let limit = if state.limit > 0: uint(state.limit) else: 0'u
+    if newSize > oldSize:
+      let grow = newSize - oldSize
+      if grow > limit or uint(state.allocated) > limit - grow:
+        return nil  # refuse allocation, Lua will raise LUA_ERRMEM
     let newp = if p == nil: c_malloc(nsize)
                else: c_realloc(p, nsize)
     if newp != nil:
-      state.allocated += delta
+      if newSize >= oldSize:
+        state.allocated += int(newSize - oldSize)
+      else:
+        let shrink = oldSize - newSize
+        if shrink >= uint(state.allocated):
+          state.allocated = 0
+        else:
+          state.allocated -= int(shrink)
     return newp
 
 proc luaL_newstate_limited*(allocState: ptr LuaAllocState, memLimit: int = defaultLuaMemoryLimit): LuaState =
@@ -218,6 +235,7 @@ proc luaL_newstate_limited*(allocState: ptr LuaAllocState, memLimit: int = defau
 # ---------------------------------------------------------------------------
 
 proc luaL_loadfilex*(L: LuaState, filename: cstring, mode: cstring): cint {.importc, cdecl.}
+proc luaL_loadbufferx*(L: LuaState, buff: cstring, sz: csize_t, name: cstring, mode: cstring): cint {.importc, cdecl.}
 proc luaL_loadstring*(L: LuaState, s: cstring): cint {.importc, cdecl.}
 proc lua_pcallk*(L: LuaState, nargs, nresults, errfunc: cint,
                  ctx: cint, k: pointer): cint {.importc, cdecl.}

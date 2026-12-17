@@ -1,7 +1,7 @@
 ## Core types for matchstick's internal state.
 ## These are populated by the Lua VM callbacks and consumed by the renderer.
 
-import std/[tables, options, json]
+import std/[tables, options, json, strutils]
 
 type
   Action* = enum
@@ -218,6 +218,10 @@ type
     tcpStrict*: bool
     broadcastDrop*: bool
 
+  MssClampRule* = object
+    chain*: string             ## "forward", "output", "postrouting"
+    size*: int                 ## 0 = auto PMTUD ("rt mtu"), >0 = explicit MSS
+
   # ------------------------------------------------------------------
   # Top-level firewall state
   # ------------------------------------------------------------------
@@ -233,7 +237,7 @@ type
     dnatRules*: seq[DnatRule]
     snatRules*: seq[SnatRule]
     redirectRules*: seq[RedirectRule]
-    mssClamp*: seq[string]         ## chain names to apply MSS clamping ("forward", "output")
+    mssClamp*: seq[MssClampRule]   ## MSS clamping rules
     ipLists*: OrderedTable[string, IpList]
     dhcp*: seq[DhcpConfig]
     docker*: Option[DockerConfig]
@@ -246,6 +250,7 @@ type
     ## Used to detect collisions.
     names*: OrderedTable[string, string]  ## name -> "zone" or "host"
     includedFiles*: seq[string]
+    includeStack*: seq[string]
     warnings*: seq[string]
 
 proc newFirewallState*(): FirewallState =
@@ -284,3 +289,52 @@ proc registerName*(state: FirewallState, name: string, kind: string, line: int) 
       "name \"" & name & "\" is already registered as a " & existingKind &
       ", cannot reuse as a " & kind & " (line " & $line & ")")
   state.names[name] = kind
+
+const validRateUnits* = ["second", "minute", "hour", "day"]
+
+proc parseRateSpec*(s: string): tuple[ok: bool, rate: int, per: string, burst: int] =
+  ## Parse a rate specification like "5/minute", "10/second burst 20", or
+  ## "5/minute burst 5 packets". Returns ok=false on invalid input.
+  let tokens = s.strip().splitWhitespace()
+  if tokens.len == 0:
+    return (false, 0, "", 0)
+
+  let rateParts = tokens[0].split('/')
+  if rateParts.len != 2:
+    return (false, 0, "", 0)
+  let numStr = rateParts[0]
+  let unit = rateParts[1]
+  if numStr.len == 0 or unit notin validRateUnits:
+    return (false, 0, "", 0)
+  for c in numStr:
+    if c notin {'0'..'9'}:
+      return (false, 0, "", 0)
+  var rateVal: int
+  try:
+    rateVal = parseInt(numStr)
+  except ValueError:
+    return (false, 0, "", 0)
+  if rateVal < 1:
+    return (false, 0, "", 0)
+
+  var burstVal = 0
+  if tokens.len == 1:
+    return (true, rateVal, unit, 0)
+  elif tokens.len in 3..4 and tokens[1] == "burst":
+    if tokens.len == 4 and tokens[3] != "packets":
+      return (false, 0, "", 0)
+    let bStr = tokens[2]
+    if bStr.len == 0:
+      return (false, 0, "", 0)
+    for c in bStr:
+      if c notin {'0'..'9'}:
+        return (false, 0, "", 0)
+    try:
+      burstVal = parseInt(bStr)
+    except ValueError:
+      return (false, 0, "", 0)
+    if burstVal < 0:
+      return (false, 0, "", 0)
+    return (true, rateVal, unit, burstVal)
+  else:
+    return (false, 0, "", 0)

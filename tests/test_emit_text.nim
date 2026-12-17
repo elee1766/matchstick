@@ -101,12 +101,18 @@ suite "Stmt text: all variants":
   test "dnat with port":
     var w = newWriter(); w.emitStmt(dnatStmt("10.0.0.1", 8080, "ip"))
     check w.result == "dnat ip to 10.0.0.1:8080"
+  test "dnat ipv6 with port brackets address":
+    var w = newWriter(); w.emitStmt(dnatStmt("2001:db8::10", 8080, "ip6"))
+    check w.result == "dnat ip6 to [2001:db8::10]:8080"
   test "snat":
     var w = newWriter(); w.emitStmt(snatStmt("1.2.3.4", 0, "ip"))
     check w.result == "snat ip to 1.2.3.4"
   test "snat with port":
     var w = newWriter(); w.emitStmt(snatStmt("1.2.3.4", 1024, "ip"))
     check w.result == "snat ip to 1.2.3.4:1024"
+  test "snat ipv6 with port brackets address":
+    var w = newWriter(); w.emitStmt(snatStmt("2001:db8::1", 1024, "ip6"))
+    check w.result == "snat ip6 to [2001:db8::1]:1024"
   test "masquerade":
     var w = newWriter(); w.emitStmt(masqueradeStmt()); check w.result == "masquerade"
   test "masquerade with port":

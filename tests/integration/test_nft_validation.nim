@@ -217,6 +217,42 @@ fw:snat({ from = "10.0.0.0/8", oif = "eth0", masquerade = true })
 fw:snat({ from = "10.0.0.0/8", daddr = "172.16.0.10", oif = "eth2", proto = "tcp", port = {80, 443}, addr = "172.16.0.1" })
 """
 
+const cfgAuditFeatures = """
+local ssh = fw:service("ssh", "tcp", 22)
+local self = fw:zone("fw")
+local wan = fw:zone("wan", "eth0")
+local lan = fw:zone("lan", "eth1")
+local dmz = fw:zone("dmz", "eth2")
+local host6 = fw:host("host6", { zone = dmz, addr = "2001:db8:2::10" })
+
+fw:config({
+  log_rate = "10/second burst 20",
+  log_level = "warn",
+  input_policy = "accept",
+})
+
+fw:iplist("multi_flag", {
+  type = "ipv4",
+  flags = "interval, timeout",
+  elements = { "10.20.0.0/16" },
+})
+
+fw:policy(wan, self, "drop", { log = true })
+fw:policy(lan, wan, "accept")
+
+fw:rule(wan, self, "accept", { service = ssh, rate = util:rate("5/minute", { burst = 10, name = "ssh_shared" }) })
+fw:rule(wan, self, "accept", { proto = "icmp", port = "echo-request", log = "PING " })
+fw:rule(wan, self, "accept", { proto = "udp" })
+fw:rule(wan, host6, "accept", { proto = "tcp", port = 443 })
+fw:rule(self, "*", "accept", { proto = "tcp", port = 443 })
+fw:rule(lan, "*", "accept", { proto = "tcp", port = 80 })
+fw:rule("*", wan, "drop", { proto = "tcp", port = 25 })
+
+fw:dnat({ iface = wan, daddr = "2001:db8:1::1", proto = "tcp", port = 8443, dest = host6, dest_port = 443 })
+fw:snat({ from = "2001:db8:2::/64", oif = "eth0", masquerade = true })
+fw:mss_clamp("forward", 1400)
+"""
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -232,6 +268,7 @@ let configs = {
   "counter": cfgCounter,
   "ipv4_only": cfgIpv4Only,
   "hairpin": cfgHairpin,
+  "audit_features": cfgAuditFeatures,
 }
 
 # Check if nft and unshare are available
@@ -290,7 +327,7 @@ suite "nft apply and list round-trip":
 suite "golden file configs":
   # Test all existing testdata configs through nft
   for name in ["full", "config", "multi_iface", "docker", "named_rate", "minimal",
-                "hooks", "custom_chain", "exceptions", "tier2_features"]:
+                "hooks", "custom_chain", "raw_nft", "exceptions", "tier2_features"]:
     test name & ".lua text accepted by nft":
       if not canRunNft:
         skip()

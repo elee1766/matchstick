@@ -18,7 +18,7 @@ const
   maxPortVal = 65535
   maxConnLimit = 1000000
   hexChars = {'0'..'9', 'a'..'f', 'A'..'F'}
-  sysctlKeyChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '.'}
+  sysctlKeyChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.'}
 
 proc checkLen(L: LuaState, s: string, maxLen: int, ctx: string) =
   if s.len > maxLen:
@@ -33,11 +33,11 @@ proc checkIdent(L: LuaState, s: string, ctx: string) =
       discard luaL_error(L, "%s: invalid character '%c' (alphanumeric, hyphen, underscore only)", ctx.cstring, c)
 
 proc checkIface(L: LuaState, s: string, ctx: string) =
-  ## Validate interface name: 1-15 chars, alphanumeric + hyphen + underscore + dot + plus (wildcard).
+  ## Validate interface name: 1-15 chars, alphanumeric + hyphen + underscore + dot + wildcard.
   if s.len == 0 or s.len > 15:
     discard luaL_error(L, "%s: interface name must be 1-15 chars, got '%s'", ctx.cstring, s.cstring)
   for c in s:
-    if c notin {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.', '+'}:
+    if c notin {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.', '+', '*'}:
       discard luaL_error(L, "%s: invalid character '%c' in interface name", ctx.cstring, c)
 
 proc checkNoShellMeta(L: LuaState, s: string, ctx: string) =
@@ -69,12 +69,6 @@ proc fwZone(L: LuaState): cint {.cdecl.} =
   let name = $luaL_checkstring(L, 2)
   checkIdent(L, name, "fw:zone")
 
-  # Check name collision
-  try:
-    state.registerName(name, "zone", line)
-  except CatchableError as e:
-    discard luaL_error(L, e.msg.cstring)
-
   var zone = Zone(name: name, line: line)
 
   # arg 3: interface(s) -- string, array of strings, or absent (fw zone)
@@ -89,7 +83,10 @@ proc fwZone(L: LuaState): cint {.cdecl.} =
     if lua_type(L, -1) == LUA_TSTRING:
       lua_pop(L, 1)
       # It's an array of interface names
-      zone.interfaces = getStringArray(L, 3)
+      let ifaces = getStringArray(L, 3)
+      for iface in ifaces:
+        checkIface(L, iface, "fw:zone '" & name & "'")
+      zone.interfaces = ifaces
     else:
       lua_pop(L, 1)
       # It might be options table (for fw:zone("dock", "docker0", { bridge = true }))
@@ -100,6 +97,12 @@ proc fwZone(L: LuaState): cint {.cdecl.} =
   # arg 4: options table (optional)
   if lua_istable(L, 4):
     zone.bridge = getBoolField(L, 4, "bridge", zone.bridge)
+
+  # Check name collision after validating all arguments
+  try:
+    state.registerName(name, "zone", line)
+  except CatchableError as e:
+    discard luaL_error(L, e.msg.cstring)
 
   state.zones[name] = zone
   pushHandle(L, zone.name, "zone", zoneHandleMT)
@@ -117,23 +120,28 @@ proc fwHost(L: LuaState): cint {.cdecl.} =
   checkIdent(L, name, "fw:host")
   luaL_checktype(L, 3, LUA_TTABLE)
 
-  try:
-    state.registerName(name, "host", line)
-  except CatchableError as e:
-    discard luaL_error(L, e.msg.cstring)
-
   # Resolve zone from opts.zone
   discard lua_getfield(L, 3, "zone")
   if lua_isnoneornil(L, -1):
+    lua_pop(L, 1)
     discard luaL_error(L, "fw:host '%s': missing 'zone' field", name.cstring)
   let ep = resolveEndpoint(L, state, -1)
   lua_pop(L, 1)
+  if ep.zone == nil:
+    discard luaL_error(L, "fw:host '%s': zone cannot be wildcard '*'", name.cstring)
+  if ep.host.isSome:
+    discard luaL_error(L, "fw:host '%s': 'zone' must be a zone, not a host", name.cstring)
 
   let addr4 = getStringField(L, 3, "addr")
   if addr4 == "":
     discard luaL_error(L, "fw:host '%s': missing 'addr' field", name.cstring)
   checkLen(L, addr4, 45, "fw:host '" & name & "' addr")  # max IPv6 length
   checkNoShellMeta(L, addr4, "fw:host '" & name & "' addr")
+
+  try:
+    state.registerName(name, "host", line)
+  except CatchableError as e:
+    discard luaL_error(L, e.msg.cstring)
 
   var host = Host(
     name: name,
@@ -231,10 +239,10 @@ proc fwService(L: LuaState): cint {.cdecl.} =
 proc fwLaundry(L: LuaState): cint {.cdecl.} =
   let state = getState(L)
   if lua_istable(L, 2):
-    state.laundry.rpfilter = getBoolField(L, 2, "rpfilter", true)
-    state.laundry.bogonDrop = getBoolField(L, 2, "bogon_drop", true)
-    state.laundry.tcpStrict = getBoolField(L, 2, "tcp_strict", true)
-    state.laundry.broadcastDrop = getBoolField(L, 2, "broadcast_drop", true)
+    state.laundry.rpfilter = getBoolField(L, 2, "rpfilter", state.laundry.rpfilter)
+    state.laundry.bogonDrop = getBoolField(L, 2, "bogon_drop", state.laundry.bogonDrop)
+    state.laundry.tcpStrict = getBoolField(L, 2, "tcp_strict", state.laundry.tcpStrict)
+    state.laundry.broadcastDrop = getBoolField(L, 2, "broadcast_drop", state.laundry.broadcastDrop)
   return 0
 
 # ---------------------------------------------------------------------------
@@ -257,6 +265,8 @@ proc fwDhcp(L: LuaState): cint {.cdecl.} =
 
   if ep.zone == nil:
     discard luaL_error(L, "fw:dhcp: zone is required")
+  if ep.host.isSome:
+    discard luaL_error(L, "fw:dhcp: expected a zone, not a host")
   if ep.zone.interfaces.len == 0:
     discard luaL_error(L, "fw:dhcp: zone '%s' has no interfaces", ep.zone.name.cstring)
 
@@ -344,15 +354,17 @@ proc fwRule(L: LuaState): cint {.cdecl.} =
         checkLen(L, rule.log, maxStringLen, "fw:rule log")
         checkNoShellMeta(L, rule.log, "fw:rule log")
 
-      # Raw daddr (IP string for forward rules to specific destinations)
-      let rawDaddr = getStringField(L, 5, "daddr")
-      if rawDaddr != "":
-        checkLen(L, rawDaddr, 45, "fw:rule daddr")
-        checkNoShellMeta(L, rawDaddr, "fw:rule daddr")
-        if rawDaddr in state.hosts:
-          rule.daddrRaw = state.hosts[rawDaddr].addr4
-        else:
-          rule.daddrRaw = rawDaddr
+      # Raw daddr (IP string, host name, or host handle for forward rules to specific destinations)
+      discard lua_getfield(L, 5, "daddr")
+      if not lua_isnoneornil(L, -1):
+        let resolvedDaddr = resolveHostAddr(L, state, -1)
+        lua_pop(L, 1)
+        if resolvedDaddr != "":
+          checkLen(L, resolvedDaddr, 45, "fw:rule daddr")
+          checkNoShellMeta(L, resolvedDaddr, "fw:rule daddr")
+          rule.daddrRaw = resolvedDaddr
+      else:
+        lua_pop(L, 1)
 
       rule.comment = getStringField(L, 5, "comment")
       if rule.comment != "":
@@ -361,13 +373,23 @@ proc fwRule(L: LuaState): cint {.cdecl.} =
       # Rate limit
       discard lua_getfield(L, 5, "rate")
       if lua_istable(L, -1):
-        let rate = RateLimit(
-          rate: getStringField(L, -1, "rate"),
-          burst: getIntField(L, -1, "burst", 0),
-          name: getStringField(L, -1, "name"),
-        )
-        rule.rate = some(rate)
-      lua_pop(L, 1)
+        let rateStr = getStringField(L, -1, "rate")
+        let burstVal = getIntField(L, -1, "burst", 0)
+        let rateName = getStringField(L, -1, "name")
+        lua_pop(L, 1)
+        if rateStr == "" or not parseRateSpec(rateStr).ok:
+          discard luaL_error(L, "fw:rule: invalid rate '%s' (expected e.g. '5/minute')", rateStr.cstring)
+        if burstVal < 0:
+          discard luaL_error(L, "fw:rule: rate burst must be >= 0, got %d", burstVal.cint)
+        if rateName != "":
+          checkIdent(L, rateName, "fw:rule rate name")
+        rule.rate = some(RateLimit(
+          rate: rateStr,
+          burst: burstVal,
+          name: rateName,
+        ))
+      else:
+        lua_pop(L, 1)
 
   state.rules.add rule
   return 0
@@ -384,13 +406,21 @@ proc fwDnat(L: LuaState): cint {.cdecl.} =
   # Resolve iface (zone)
   discard lua_getfield(L, 2, "iface")
   if lua_isnoneornil(L, -1):
+    lua_pop(L, 1)
     discard luaL_error(L, "fw:dnat: missing 'iface' field")
   let ifaceEp = resolveEndpoint(L, state, -1)
   lua_pop(L, 1)
+  if ifaceEp.zone == nil:
+    discard luaL_error(L, "fw:dnat: 'iface' cannot be wildcard '*'")
+  if ifaceEp.host.isSome:
+    discard luaL_error(L, "fw:dnat: 'iface' must be a zone, not a host")
+  if ifaceEp.zone.interfaces.len == 0:
+    discard luaL_error(L, "fw:dnat: zone '%s' has no interfaces", ifaceEp.zone.name.cstring)
 
   # Resolve dest
   discard lua_getfield(L, 2, "dest")
   if lua_isnoneornil(L, -1):
+    lua_pop(L, 1)
     discard luaL_error(L, "fw:dnat: missing 'dest' field")
   let dest = resolveHostAddr(L, state, -1)
   lua_pop(L, 1)
@@ -513,10 +543,13 @@ proc fwConfig(L: LuaState): cint {.cdecl.} =
   if lr != "":
     checkLen(L, lr, maxStringLen, "fw:config log_rate")
     checkNoShellMeta(L, lr, "fw:config log_rate")
+    if not parseRateSpec(lr).ok:
+      discard luaL_error(L, "fw:config: invalid log_rate '%s' (expected e.g. '5/minute burst 5')", lr.cstring)
     state.config.logRate = lr
 
   let lp = getStringField(L, 2, "log_prefix")
   if lp != "":
+    checkLen(L, lp, maxStringLen, "fw:config log_prefix")
     # Validate no nftables-breaking characters
     for c in lp:
       if c in {'"', '\\', '\n', '\r'}:
@@ -536,8 +569,15 @@ proc fwConfig(L: LuaState): cint {.cdecl.} =
       discard luaL_error(L, "fw:config: family must be 'inet' or 'ip', got '%s'", fam.cstring)
     state.config.family = fam
 
-  state.config.logSetSize = getIntField(L, 2, "log_set_size", state.config.logSetSize)
-  state.config.logSetTimeout = getIntField(L, 2, "log_set_timeout", state.config.logSetTimeout)
+  let lss = getIntField(L, 2, "log_set_size", state.config.logSetSize)
+  if lss < 1:
+    discard luaL_error(L, "fw:config: log_set_size must be >= 1, got %d", lss.cint)
+  state.config.logSetSize = lss
+
+  let lst = getIntField(L, 2, "log_set_timeout", state.config.logSetTimeout)
+  if lst < 1:
+    discard luaL_error(L, "fw:config: log_set_timeout must be >= 1, got %d", lst.cint)
+  state.config.logSetTimeout = lst
   state.config.counter = getBoolField(L, 2, "counter", state.config.counter)
 
   let ip = getStringField(L, 2, "input_policy")
@@ -618,19 +658,24 @@ proc fwSysctl(L: LuaState): cint {.cdecl.} =
   elif lua_istable(L, 2):
     lua_pushnil(L)
     while lua_next(L, 2) != 0:
-      if lua_type(L, -2) == LUA_TSTRING:
-        let key = $lua_tostring(L, -2)
-        validateSysctlKey(L, key)
-        if lua_isboolean(L, -1) and lua_toboolean(L, -1) == 0:
-          state.sysctlOverrides.add SysctlEntry(key: key, unset: true)
-        elif lua_type(L, -1) == LUA_TSTRING:
-          let value = $lua_tostring(L, -1)
-          validateSysctlValue(L, key, value)
-          state.sysctlOverrides.add SysctlEntry(key: key, value: value)
-        elif lua_isinteger(L, -1) != 0:
-          let value = $lua_tointeger(L, -1)
-          validateSysctlValue(L, key, value)
-          state.sysctlOverrides.add SysctlEntry(key: key, value: value)
+      if lua_type(L, -2) != LUA_TSTRING:
+        lua_pop(L, 2)
+        discard luaL_error(L, "fw:sysctl: table keys must be strings")
+      let key = $lua_tostring(L, -2)
+      validateSysctlKey(L, key)
+      if lua_isboolean(L, -1) and lua_toboolean(L, -1) == 0:
+        state.sysctlOverrides.add SysctlEntry(key: key, unset: true)
+      elif lua_type(L, -1) == LUA_TSTRING:
+        let value = $lua_tostring(L, -1)
+        validateSysctlValue(L, key, value)
+        state.sysctlOverrides.add SysctlEntry(key: key, value: value)
+      elif lua_isinteger(L, -1) != 0:
+        let value = $lua_tointeger(L, -1)
+        validateSysctlValue(L, key, value)
+        state.sysctlOverrides.add SysctlEntry(key: key, value: value)
+      else:
+        lua_pop(L, 2)
+        discard luaL_error(L, "fw:sysctl: value for '%s' must be a string, integer, or false", key.cstring)
       lua_pop(L, 1)
   else:
     discard luaL_error(L, "fw:sysctl: expected (key, value) strings or a table")
@@ -648,9 +693,16 @@ proc fwRedirect(L: LuaState): cint {.cdecl.} =
 
   discard lua_getfield(L, 2, "iface")
   if lua_isnoneornil(L, -1):
+    lua_pop(L, 1)
     discard luaL_error(L, "fw:redirect: missing 'iface' field")
   let ifaceEp = resolveEndpoint(L, state, -1)
   lua_pop(L, 1)
+  if ifaceEp.zone == nil:
+    discard luaL_error(L, "fw:redirect: 'iface' cannot be wildcard '*'")
+  if ifaceEp.host.isSome:
+    discard luaL_error(L, "fw:redirect: 'iface' must be a zone, not a host")
+  if ifaceEp.zone.interfaces.len == 0:
+    discard luaL_error(L, "fw:redirect: zone '%s' has no interfaces", ifaceEp.zone.name.cstring)
 
   let destPort = getIntField(L, 2, "dest_port", 0)
   if destPort == 0:
@@ -687,7 +739,20 @@ proc fwMssClamp(L: LuaState): cint {.cdecl.} =
   if chain notin ["forward", "output", "postrouting"]:
     discard luaL_error(L, "fw:mss_clamp: chain must be forward/output/postrouting, got '%s'", chain.cstring)
 
-  state.mssClamp.add chain
+  var size = 0
+  if not lua_isnoneornil(L, 3):
+    if lua_isinteger(L, 3) == 0:
+      discard luaL_error(L, "fw:mss_clamp: size must be an integer")
+    size = int(lua_tointeger(L, 3))
+    if size < 536 or size > 65535:
+      discard luaL_error(L, "fw:mss_clamp: size must be 536-65535, got %d", size.cint)
+
+  # Deduplicate by chain target (last call wins) so we don't emit duplicate chains
+  for existing in state.mssClamp.mitems:
+    if existing.chain == chain:
+      existing.size = size
+      return 0
+  state.mssClamp.add MssClampRule(chain: chain, size: size)
   return 0
 
 # ---------------------------------------------------------------------------
@@ -835,39 +900,103 @@ proc fwException(L: LuaState): cint {.cdecl.} =
 
 const maxIncludeDepth = 8  # Each level uses ~10 Lua C stack slots; keep well under LUAI_MAXCSTACK
 
+proc globMatch(pattern, text: string): bool =
+  ## Full-string glob matcher supporting '*', '?', and '[...]' character classes.
+  var pi, si = 0
+  var starPi = -1
+  var starSi = -1
+  while si < text.len:
+    if pi < pattern.len and pattern[pi] == '*':
+      starPi = pi
+      starSi = si
+      inc pi
+    elif pi < pattern.len and pattern[pi] == '?':
+      inc pi
+      inc si
+    elif pi < pattern.len and pattern[pi] == '[':
+      let closeIdx = pattern.find(']', pi + 1)
+      if closeIdx > pi + 1:
+        var negate = false
+        var startIdx = pi + 1
+        if pattern[startIdx] in {'!', '^'}:
+          negate = true
+          inc startIdx
+        var matched = false
+        var ci = startIdx
+        while ci < closeIdx:
+          if ci + 2 < closeIdx and pattern[ci + 1] == '-':
+            if text[si] >= pattern[ci] and text[si] <= pattern[ci + 2]:
+              matched = true
+            ci += 3
+          else:
+            if text[si] == pattern[ci]:
+              matched = true
+            inc ci
+        if negate: matched = not matched
+        if matched:
+          pi = closeIdx + 1
+          inc si
+          continue
+      elif pattern[pi] == text[si]:
+        inc pi
+        inc si
+        continue
+      if starPi != -1:
+        pi = starPi + 1
+        inc starSi
+        si = starSi
+      else:
+        return false
+    elif pi < pattern.len and pattern[pi] == text[si]:
+      inc pi
+      inc si
+    elif starPi != -1:
+      pi = starPi + 1
+      inc starSi
+      si = starSi
+    else:
+      return false
+  while pi < pattern.len and pattern[pi] == '*':
+    inc pi
+  return pi == pattern.len
+
 proc includeOneFile(L: LuaState, state: FirewallState, fullPath: string) =
-  ## Load and execute a single Lua file. Handles depth limit, duplicate
-  ## detection, config dir switching, and frame state safety.
-  if state.includedFiles.len >= maxIncludeDepth:
+  ## Load and execute a single Lua file. Handles nesting depth limit, circular
+  ## include detection, duplicate warnings, config dir switching, and frame safety.
+  if fullPath in state.includeStack:
+    discard luaL_error(L, "fw:include: circular include detected: '%s'", fullPath.cstring)
+  if state.includeStack.len >= maxIncludeDepth:
     discard luaL_error(L, "fw:include: maximum include depth (%d) exceeded", maxIncludeDepth.cint)
 
   if fullPath in state.includedFiles:
     state.warnings.add "warning: file already included: " & fullPath
   state.includedFiles.add fullPath
+  state.includeStack.add fullPath
 
   let prevDir = getConfigDir(L)
   setConfigDir(L, fullPath.parentDir)
 
-  var status = luaL_loadfile(L, fullPath.cstring)
+  var status = luaL_loadfilex(L, fullPath.cstring, "t")
   if status != LUA_OK:
+    discard state.includeStack.pop()
+    setConfigDir(L, prevDir)
     discard luaL_error(L, "fw:include: %s", lua_tostring(L, -1))
 
   let savedFrameState = getFrameState()
   status = lua_pcall(L, 0, LUA_MULTRET, 0)
   setFrameState(savedFrameState)
+  discard state.includeStack.pop()
+  setConfigDir(L, prevDir)
   if status != LUA_OK:
     discard luaL_error(L, "fw:include: %s", lua_tostring(L, -1))
-
-  setConfigDir(L, prevDir)
 
 proc resolveIncludePath(L: LuaState, state: FirewallState, path, configDir: string): string =
   ## Resolve and validate an include path. Returns the absolute path.
   let fullPath = absolutePath(configDir / path)
-  let configRoot = if state.includedFiles.len > 0:
-                     state.includedFiles[0].parentDir
-                   else: configDir
-  let normalRoot = try: expandFilename(absolutePath(configRoot))
-                   except OSError: absolutePath(configRoot)
+  let configRoot = getConfigRoot(L)
+  let rootDir = if configRoot != "": configRoot else: configDir
+  let normalRoot = try: expandFilename(absolutePath(rootDir))
+                   except OSError: absolutePath(rootDir)
   let resolvedPath = try: expandFilename(fullPath)
                      except OSError: fullPath
   if not resolvedPath.startsWith(normalRoot & "/") and resolvedPath != normalRoot:
@@ -893,7 +1022,8 @@ proc fwInclude(L: LuaState): cint {.cdecl.} =
   if isGlob:
     # Glob include: match files, sort alphabetically, skip dotfiles.
     # No matches is not an error (like Shorewall).
-    let dir = absolutePath(configDir / path.parentDir)
+    let dirRel = path.parentDir
+    let dir = resolveIncludePath(L, state, (if dirRel == "": "." else: dirRel), configDir)
     let pattern = path.extractFilename
     var matches: seq[string]
     if dirExists(dir):
@@ -901,20 +1031,8 @@ proc fwInclude(L: LuaState): cint {.cdecl.} =
         if kind != pcFile: continue
         let name = p.extractFilename
         if name.startsWith("."): continue  # skip dotfiles
-        # Simple glob matching
-        var match = true
-        var si, pi = 0
-        while pi < pattern.len and si < name.len:
-          if pattern[pi] == '*':
-            if pi + 1 >= pattern.len: si = name.len; break
-            pi += 1
-            while si < name.len and name[si] != pattern[pi]: si += 1
-          elif pattern[pi] == '?' or pattern[pi] == name[si]:
-            pi += 1; si += 1
-          else:
-            match = false; break
-        if pi < pattern.len and pattern[pi] != '*': match = false
-        if match: matches.add p
+        if globMatch(pattern, name):
+          matches.add p
     matches.sort()
     for m in matches:
       discard resolveIncludePath(L, state, m.relativePath(configDir), configDir)
@@ -934,12 +1052,18 @@ proc fwInclude(L: LuaState): cint {.cdecl.} =
 
 proc utilRate(L: LuaState): cint {.cdecl.} =
   let rateStr = $luaL_checkstring(L, 2)
+  if not parseRateSpec(rateStr).ok:
+    discard luaL_error(L, "util:rate: invalid rate '%s' (expected e.g. '5/minute')", rateStr.cstring)
 
   var burst = 0
   var name = ""
   if lua_istable(L, 3):
     burst = getIntField(L, 3, "burst", 0)
+    if burst < 0:
+      discard luaL_error(L, "util:rate: burst must be >= 0, got %d", burst.cint)
     name = getStringField(L, 3, "name")
+    if name != "":
+      checkIdent(L, name, "util:rate name")
 
   # Return a table with rate info (consumed by fw:rule)
   lua_newtable(L)
@@ -969,8 +1093,10 @@ proc setupLuaVM*(L: LuaState, state: FirewallState, configFile: string) =
   lua_pushlightuserdata(L, cast[pointer](state))
   lua_setfield(L, LUA_REGISTRYINDEX, stateRegistryKey)
 
-  # Store config file directory in registry
-  setConfigDir(L, configFile.absolutePath.parentDir)
+  # Store config file directory and root directory in registry
+  let rootDir = configFile.absolutePath.parentDir
+  setConfigDir(L, rootDir)
+  setConfigRoot(L, rootDir)
 
   # Create metatables for handle types (for identification)
   discard luaL_newmetatable(L, zoneHandleMT)

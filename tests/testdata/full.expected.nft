@@ -274,7 +274,7 @@ table inet matchstick {
         tcp dport 443 accept
         udp dport 443 accept
         tcp dport 22 accept
-        tcp dport 22 accept
+        tcp dport 22 limit rate 3/minute burst 5 packets accept
         tcp dport { 8080, 8443, 9090 } accept
         udp dport 10000-10100 accept
         update @_lograte_4 { ip saddr limit rate 5/minute burst 5 packets } log prefix "matchstick wan_to_fw drop "
@@ -286,7 +286,7 @@ table inet matchstick {
         tcp dport 443 accept
         udp dport 443 accept
         tcp dport 22 accept
-        tcp dport 22 accept
+        tcp dport 22 limit rate 3/minute burst 5 packets accept
         tcp dport { 8080, 8443, 9090 } accept
         udp dport 10000-10100 accept
         update @_lograte_6 { ip6 saddr limit rate 5/minute burst 5 packets } log prefix "matchstick wan_to_fw drop "

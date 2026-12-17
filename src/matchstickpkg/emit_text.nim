@@ -152,10 +152,59 @@ proc njtSet(tag: string, val: JsonNode): string =
   else: $val
 proc njtMangle(tag: string, val: JsonNode): string =
   nftJsonToText(val.getOrDefault("key")) & " set " & nftJsonToText(val.getOrDefault("value"))
+proc formatNatTarget(addrStr: string, port: int): string =
+  if port > 0:
+    if ':' in addrStr and not addrStr.startsWith("["):
+      "[" & addrStr & "]:" & $port
+    else:
+      addrStr & ":" & $port
+  else:
+    addrStr
+
 proc njtNat(tag: string, val: JsonNode): string =
-  result = tag & " " & val.getOrDefault("family").getStr("ip") & " to " & val.getOrDefault("addr").getStr()
+  let addrStr = val.getOrDefault("addr").getStr()
   let port = val.getOrDefault("port").getInt()
-  if port > 0: result &= ":" & $port
+  tag & " " & val.getOrDefault("family").getStr("ip") & " to " & formatNatTarget(addrStr, port)
+
+proc njtQueue(tag: string, val: JsonNode): string =
+  result = "queue num " & $val.getOrDefault("num").getInt()
+  let flags = val.getOrDefault("flags").getStr()
+  if flags != "": result &= " " & flags
+
+proc njtDup(tag: string, val: JsonNode): string =
+  result = "dup to " & val.getOrDefault("addr").getStr()
+  let dev = val.getOrDefault("dev").getStr()
+  if dev != "": result &= " device " & dev
+
+proc njtQuota(tag: string, val: JsonNode): string =
+  result = "quota "
+  if val.getOrDefault("inv").getBool(false): result &= "over "
+  result &= $val.getOrDefault("val").getInt() & " " & val.getOrDefault("val_unit").getStr("bytes")
+
+proc njtFib(tag: string, val: JsonNode): string =
+  var flags: seq[string]
+  if "flags" in val and val["flags"].kind == JArray:
+    for f in val["flags"]: flags.add f.getStr()
+  "fib " & flags.join(" . ") & " " & val.getOrDefault("result").getStr()
+
+proc njtCtCount(tag: string, val: JsonNode): string =
+  result = "ct count "
+  if val.getOrDefault("inv").getBool(false): result &= "over "
+  result &= $val.getOrDefault("val").getInt()
+
+proc njtRedirect(tag: string, val: JsonNode): string =
+  let port = val.getOrDefault("port").getInt()
+  if port > 0: "redirect to :" & $port
+  else: "redirect"
+
+proc njtVmap(tag: string, val: JsonNode): string =
+  nftJsonToText(val.getOrDefault("key")) & " vmap " & nftJsonToText(val.getOrDefault("data"))
+
+proc njtBinOp(tag: string, val: JsonNode): string =
+  if val.kind == JArray and val.len == 2:
+    if tag == "|": nftJsonToText(val[0]) & "|" & nftJsonToText(val[1])
+    else: nftJsonToText(val[0]) & " " & tag & " " & nftJsonToText(val[1])
+  else: $val
 
 var njtHandlers: Table[string, proc(tag: string, val: JsonNode): string]
 
@@ -179,6 +228,15 @@ proc initNjtHandlers() =
   njtHandlers["dnat"] = njtNat
   njtHandlers["snat"] = njtNat
   njtHandlers["tproxy"] = njtNat
+  njtHandlers["queue"] = njtQueue
+  njtHandlers["dup"] = njtDup
+  njtHandlers["quota"] = njtQuota
+  njtHandlers["fib"] = njtFib
+  njtHandlers["ct count"] = njtCtCount
+  njtHandlers["redirect"] = njtRedirect
+  njtHandlers["vmap"] = njtVmap
+  njtHandlers["|"] = njtBinOp
+  njtHandlers["&"] = njtBinOp
 initNjtHandlers()
 
 proc nftJsonToText*(j: JsonNode): string =
@@ -202,6 +260,15 @@ proc nftJsonToText*(j: JsonNode): string =
   else:
     return $j
 
+proc formatRawRuleExpr(r: JsonNode): string =
+  if r != nil and "expr" in r and r["expr"].kind == JArray:
+    var parts: seq[string]
+    for expr in r["expr"]:
+      parts.add nftJsonToText(expr)
+    result = parts.join(" ")
+    if "comment" in r and r["comment"].kind == JString:
+      result &= " comment \"" & escapeNftString(r["comment"].getStr()) & "\""
+
 proc nftJsonCmdToText*(w: var Writer, j: JsonNode) =
   ## Render a top-level nftables JSON command object as text.
   if j == nil or j.kind != JObject: return
@@ -219,11 +286,14 @@ proc nftJsonCmdToText*(w: var Writer, j: JsonNode) =
           w.line("type " & typ & " hook " & hook & " priority " & $prio & "; policy " & policy & ";")
     if "rule" in add:
       let r = add["rule"]
-      if "expr" in r and r["expr"].kind == JArray:
-        var parts: seq[string]
-        for expr in r["expr"]:
-          parts.add nftJsonToText(expr)
-        w.line(parts.join(" "))
+      let chainName = r.getOrDefault("chain").getStr()
+      let line = formatRawRuleExpr(r)
+      if line != "":
+        if chainName != "":
+          w.braced("chain " & chainName):
+            w.line(line)
+        else:
+          w.line(line)
     if "set" in add:
       let s = add["set"]
       let name = s.getOrDefault("name").getStr()
@@ -274,19 +344,16 @@ proc emitStmt*(w: var Writer, s: Stmt) =
     w.add $s.limitRate & "/" & s.limitPer
     if s.limitBurst > 0: w.add " burst " & $s.limitBurst & " packets"
   of skDnat:
-    w.add "dnat " & s.dnatFamily & " to " & s.dnatAddr
-    if s.dnatPort > 0: w.add ":" & $s.dnatPort
+    w.add "dnat " & s.dnatFamily & " to " & formatNatTarget(s.dnatAddr, s.dnatPort)
   of skSnat:
-    w.add "snat " & s.snatFamily & " to " & s.snatAddr
-    if s.snatPort > 0: w.add ":" & $s.snatPort
+    w.add "snat " & s.snatFamily & " to " & formatNatTarget(s.snatAddr, s.snatPort)
   of skMasquerade:
     w.add "masquerade"
     if s.masqPort > 0: w.add " to :" & $s.masqPort
   of skRedirect:
     w.add "redirect to :" & $s.redirectPort
   of skTproxy:
-    w.add "tproxy " & s.tproxyFamily & " to " & s.tproxyAddr
-    if s.tproxyPort > 0: w.add ":" & $s.tproxyPort
+    w.add "tproxy " & s.tproxyFamily & " to " & formatNatTarget(s.tproxyAddr, s.tproxyPort)
   of skVmap:    w.add s.vmapKey.toMatchLeft & " vmap " & s.vmapData.toText
   of skMangle:  w.add s.mangleKey.toText & " set " & s.mangleValue.toText
   of skUpdate:
@@ -384,11 +451,18 @@ proc emitText*(rs: NftRuleset): string =
         let key: TK = (m.family, m.table)
         if key in maps: maps[key].add m
     of nckRaw:
-      # Associate raw JSON commands with the most recently added table
+      # Associate raw JSON commands with their declared target table (or main table)
       if tableOrder.len > 0:
-        let key = tableOrder[^1]
         for rawCmd in cmd.rawCmds:
-          rawJsonCmds.mgetOrPut(key, @[]).add rawCmd
+          var targetKey = tableOrder[0]
+          if rawCmd != nil and rawCmd.kind == JObject and "add" in rawCmd and rawCmd["add"].kind == JObject:
+            for _, obj in rawCmd["add"]:
+              if obj.kind == JObject and "family" in obj and "table" in obj:
+                let candidate: TK = (obj["family"].getStr(), obj["table"].getStr())
+                if candidate in chains:
+                  targetKey = candidate
+                break
+          rawJsonCmds.mgetOrPut(targetKey, @[]).add rawCmd
     else: discard
 
   for key in tableOrder:
@@ -402,8 +476,44 @@ proc emitText*(rs: NftRuleset): string =
     w.emptyLine()
     w.braced("table " & tblId):
       # Raw nftables JSON commands (injected via fw:raw_nft)
+      # Group raw rules targeting raw chains inside their chain block so nft -f accepts them.
       let raws = rawJsonCmds.getOrDefault(key, @[])
+      var rawChainRules: Table[string, seq[string]]
+      var rawChainNames: seq[string]
       for rawJ in raws:
+        if rawJ != nil and rawJ.kind == JObject and "add" in rawJ and rawJ["add"].kind == JObject:
+          let add = rawJ["add"]
+          if "chain" in add and add["chain"].kind == JObject:
+            rawChainNames.add add["chain"].getOrDefault("name").getStr()
+      for rawJ in raws:
+        if rawJ != nil and rawJ.kind == JObject and "add" in rawJ and rawJ["add"].kind == JObject:
+          let add = rawJ["add"]
+          if "rule" in add and add["rule"].kind == JObject:
+            let cname = add["rule"].getOrDefault("chain").getStr()
+            if cname in rawChainNames:
+              let line = formatRawRuleExpr(add["rule"])
+              if line != "":
+                rawChainRules.mgetOrPut(cname, @[]).add line
+      for rawJ in raws:
+        if rawJ != nil and rawJ.kind == JObject and "add" in rawJ and rawJ["add"].kind == JObject:
+          let add = rawJ["add"]
+          if "rule" in add and add["rule"].kind == JObject and
+              add["rule"].getOrDefault("chain").getStr() in rawChainNames:
+            continue  # emitted inside its raw chain block below
+          if "chain" in add and add["chain"].kind == JObject:
+            let c = add["chain"]
+            let cname = c.getOrDefault("name").getStr()
+            w.emptyLine()
+            w.braced("chain " & cname):
+              if "type" in c:
+                let prio = c.getOrDefault("prio").getInt()
+                let hook = c.getOrDefault("hook").getStr()
+                let typ = c.getOrDefault("type").getStr()
+                let policy = c.getOrDefault("policy").getStr("accept")
+                w.line("type " & typ & " hook " & hook & " priority " & $prio & "; policy " & policy & ";")
+              for rl in rawChainRules.getOrDefault(cname, @[]):
+                w.line(rl)
+            continue
         w.emptyLine()
         w.nftJsonCmdToText(rawJ)
 

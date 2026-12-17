@@ -14,6 +14,9 @@ const
   ## Registry key for the directory of the currently executing config file
   configDirRegistryKey* = "matchstick.configdir"
 
+  ## Registry key for the root directory of the top-level config file
+  configRootRegistryKey* = "matchstick.configroot"
+
   ## Metatable names for handle types
   zoneHandleMT*  = "matchstick.zone"
   hostHandleMT*  = "matchstick.host"
@@ -41,6 +44,16 @@ proc getConfigDir*(L: LuaState): string =
 proc setConfigDir*(L: LuaState, dir: string) =
   discard lua_pushstring(L, dir.cstring)
   lua_setfield(L, LUA_REGISTRYINDEX, configDirRegistryKey)
+
+proc getConfigRoot*(L: LuaState): string =
+  discard lua_getfield(L, LUA_REGISTRYINDEX, configRootRegistryKey)
+  if lua_type(L, -1) == LUA_TSTRING:
+    result = $lua_tostring(L, -1)
+  lua_pop(L, 1)
+
+proc setConfigRoot*(L: LuaState, dir: string) =
+  discard lua_pushstring(L, dir.cstring)
+  lua_setfield(L, LUA_REGISTRYINDEX, configRootRegistryKey)
 
 proc getCurrentLine*(L: LuaState): int =
   ## Get the current Lua source line number (for error messages).
@@ -102,6 +115,8 @@ proc getStringArray*(L: LuaState, idx: cint): seq[string] =
         result.add $lua_tostring(L, -1)
       elif lua_isinteger(L, -1) != 0:
         result.add $lua_tointeger(L, -1)
+      elif lua_isnumber(L, -1) != 0:
+        result.add $int(lua_tonumber(L, -1))
       lua_pop(L, 1)
 
 proc getStringArrayField*(L: LuaState, idx: cint, key: string): seq[string] =
@@ -230,6 +245,10 @@ proc luaToJson*(L: LuaState, idx: cint, depth: int = 0): JsonNode =
   if depth > 50:
     discard luaL_error(L, "table nesting too deep (>50 levels) — possible circular reference")
     return newJNull()  # unreachable, luaL_error longjmps
+
+  if lua_checkstack(L, 4) == 0:
+    discard luaL_error(L, "Lua stack overflow while converting table")
+    return newJNull()
 
   let absIdx = lua_absindex(L, idx)
   let t = lua_type(L, absIdx)

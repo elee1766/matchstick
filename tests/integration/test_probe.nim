@@ -70,7 +70,8 @@ proc runHelper(ruleset: string, spec: JsonNode): seq[ProbeResult] =
   let (output, exitCode) = execCmdEx(cmd)
 
   if exitCode != 0 or output.strip().len == 0:
-    return @[ProbeResult(port: 0, expect: "run", got: "helper failed: " & $exitCode, ok: false)]
+    return @[ProbeResult(port: 0, expect: "run",
+      got: "helper failed (" & $exitCode & "): " & output.strip(), ok: false)]
 
   try:
     let j = parseJson(output.strip())

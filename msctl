@@ -72,15 +72,14 @@ cmd_enable() {
     "$MATCHSTICK" check "$CONFIG" >/dev/null
 
     # Apply sysctls
-    local sysctls
-    sysctls=$("$MATCHSTICK" show sysctl "$CONFIG" 2>/dev/null)
+    sysctls=$("$MATCHSTICK" show sysctl "$CONFIG" 2>/dev/null) || sysctls=""
     if [ -n "$sysctls" ]; then
         echo "applying sysctls..." >&2
-        echo "$sysctls" | while IFS='= ' read -r key value; do
+        printf '%s\n' "$sysctls" | while IFS='= ' read -r key value; do
             [ -z "$key" ] && continue
-            local path="/proc/sys/$(echo "$key" | tr '.' '/')"
-            if [ -w "$path" ]; then
-                echo "$value" > "$path" 2>/dev/null || \
+            sysctl_path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
+            if [ -w "$sysctl_path" ]; then
+                printf '%s\n' "$value" > "$sysctl_path" 2>/dev/null || \
                     echo "warning: sysctl $key: failed" >&2
             fi
         done
@@ -88,21 +87,23 @@ cmd_enable() {
 
     # Render and apply atomically via nft
     echo "applying rules..." >&2
-    local json
-    json=$("$MATCHSTICK" render --json "$CONFIG" 2>/dev/null)
+    json=$("$MATCHSTICK" render --json "$CONFIG") || {
+        echo "error: render failed" >&2
+        exit 1
+    }
     if [ -z "$json" ]; then
         echo "error: render failed" >&2
         exit 1
     fi
 
     # Validate first (dry-run)
-    echo "$json" | $NFT -j -c -f - || {
+    printf '%s\n' "$json" | "$NFT" -j -c -f - || {
         echo "error: nftables validation failed" >&2
         exit 1
     }
 
     # Apply
-    echo "$json" | $NFT -j -f - || {
+    printf '%s\n' "$json" | "$NFT" -j -f - || {
         echo "error: nftables apply failed" >&2
         exit 1
     }
@@ -113,19 +114,19 @@ cmd_enable() {
 cmd_disable() {
     require_root
     require_nft
-    $NFT delete table "$FAMILY" "$TABLE" 2>/dev/null && \
+    "$NFT" delete table "$FAMILY" "$TABLE" 2>/dev/null && \
         echo "deleted table $FAMILY $TABLE" || \
         echo "table $FAMILY $TABLE not found"
-    $NFT delete table "$FAMILY" "${TABLE}_nat" 2>/dev/null && \
+    "$NFT" delete table "$FAMILY" "${TABLE}_nat" 2>/dev/null && \
         echo "deleted table $FAMILY ${TABLE}_nat" || \
         echo "table $FAMILY ${TABLE}_nat not found"
 }
 
 cmd_status() {
     require_nft
-    $NFT list table "$FAMILY" "$TABLE" 2>/dev/null || true
-    $NFT list table "$FAMILY" "${TABLE}_nat" 2>/dev/null || true
-    if ! $NFT list table "$FAMILY" "$TABLE" >/dev/null 2>&1; then
+    "$NFT" list table "$FAMILY" "$TABLE" 2>/dev/null || true
+    "$NFT" list table "$FAMILY" "${TABLE}_nat" 2>/dev/null || true
+    if ! "$NFT" list table "$FAMILY" "$TABLE" >/dev/null 2>&1; then
         echo "matchstick is not active (table $FAMILY $TABLE not found)"
     fi
 }
@@ -139,22 +140,21 @@ cmd_diff() {
     require_nft
     require_config
     {
-        $NFT list table "$FAMILY" "$TABLE" 2>/dev/null || true
-        $NFT list table "$FAMILY" "${TABLE}_nat" 2>/dev/null || true
+        "$NFT" list table "$FAMILY" "$TABLE" 2>/dev/null || true
+        "$NFT" list table "$FAMILY" "${TABLE}_nat" 2>/dev/null || true
     } | "$MATCHSTICK" diff "$CONFIG" -
 }
 
 cmd_edit() {
     require_root
     require_config
-    local editor="${EDITOR:-vi}"
-    local tmp
+    editor="${EDITOR:-vi}"
     tmp=$(mktemp "${CONFIG}.edit.XXXXXX")
     cp "$CONFIG" "$tmp"
     if $editor "$tmp" && "$MATCHSTICK" check "$tmp"; then
         cp "$tmp" "$CONFIG"
         rm -f "$tmp"
-        "$MATCHSTICK" apply "$CONFIG"
+        cmd_enable
     else
         echo "config unchanged (validation failed or editor exited with error)" >&2
         rm -f "$tmp"

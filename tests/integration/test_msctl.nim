@@ -177,6 +177,13 @@ suite "msctl enable":
       let (output, ec) = msctlCmd(cfgInvalid, "enable")
       check ec != 0
 
+  test "msctl edit validates and applies config":
+    if not canRun: skip()
+    else:
+      let (output, ec) = msctlCmd(cfgSimple, "edit", extraEnv = "EDITOR=true")
+      check ec == 0
+      check "ok: rules applied" in output
+
 suite "msctl disable":
   test "disable without enable is harmless":
     if not canRun: skip()
