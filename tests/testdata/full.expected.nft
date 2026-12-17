@@ -77,7 +77,7 @@ table inet matchstick {
         icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, mld-listener-query, mld-listener-report } accept
         icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
         icmpv6 type echo-request limit rate 10/second burst 5 packets accept
-        meta nfproto ipv6 drop
+        meta l4proto ipv6-icmp drop
     }
 
     chain rpfilter {

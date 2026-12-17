@@ -551,8 +551,8 @@ proc buildRuleset*(state: FirewallState): NftRuleset =
       matchStmt(opEq, payloadExpr("icmpv6", "type"), strExpr("echo-request")),
       limitStmt(10, "second", burst = 5),
       acceptStmt()])
-    # Drop other ICMPv6 (scoped to ipv6 so IPv4 packets return to the caller)
-    cmds.add addRule(fam, tn, "icmp_v6", @[matchStmt(opEq, metaExpr("nfproto"), strExpr("ipv6")), dropStmt()])
+    # Drop other ICMPv6. Match l4proto, not nfproto: nfproto would also drop IPv6 TCP/UDP before the zone rules.
+    cmds.add addRule(fam, tn, "icmp_v6", @[matchStmt(opEq, metaExpr("l4proto"), strExpr("ipv6-icmp")), dropStmt()])
 
   # rpfilter
   if state.laundry.rpfilter:
