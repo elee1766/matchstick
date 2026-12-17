@@ -8,8 +8,12 @@ switch("passC", "-fstack-protector-strong -D_FORTIFY_SOURCE=2")
 
 # Use goto-based exceptions instead of setjmp/longjmp. This is faster,
 # generates smaller binaries, and avoids conflicts with Lua's own longjmp
-# error handling (see lua54/sandbox.nim).
+# error handling (see lua55/sandbox.nim).
 switch("exceptions", "goto")
+
+# ORC is a deterministic, cycle-collecting reference counter. It has no
+# stop-the-world pauses and plays well with C interop (Lua FFI).
+switch("mm", "orc")
 
 when not defined(emscripten):
   switch("passC", "-DLUA_USE_POSIX")

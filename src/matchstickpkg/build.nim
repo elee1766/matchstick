@@ -1,6 +1,6 @@
 ## build.nim - Transform FirewallState into NftRuleset IR.
 
-import std/[options, tables, strutils, sequtils, algorithm, strformat]
+import std/[options, tables, strutils, sequtils, algorithm, strformat, json]
 import ./types
 import ./nft_ir
 import ./ipaddr
@@ -634,7 +634,12 @@ proc buildRuleset*(state: FirewallState): NftRuleset =
     let cn = customChainName(cc.hook, cc.chainType, cc.priority, i)
     cmds.add addBaseChain(fam, tn, cn, cc.chainType, cc.hook, prio, "accept")
     for ruleJson in cc.rules:
-      cmds.add addRule(fam, tn, cn, @[rawStmt(ruleJson)])
+      var stmts: seq[Stmt]
+      if ruleJson.kind == JArray:
+        for s in ruleJson: stmts.add rawStmt(s)
+      else:
+        stmts.add rawStmt(ruleJson)
+      cmds.add addRule(fam, tn, cn, stmts)
 
   # Raw nftables JSON commands (fw:raw_nft) -- injected into the ruleset
   if state.rawNft.len > 0:
