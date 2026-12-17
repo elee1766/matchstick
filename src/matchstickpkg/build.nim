@@ -577,9 +577,7 @@ proc buildRuleset*(state: FirewallState): NftRuleset =
   # Input chain
   cmds.add addBaseChain(fam, tn, "input", "filter", "input", priorityVal(0, offset), inputPolicy)
   cmds.add addRule(fam, tn, "input", @[matchStmt(opEq, metaExpr("iif"), strExpr("lo")), acceptStmt()])
-  cmds.addConntrackPreamble(fam, tn, "input", hasInvalidExceptions)
-
-  # DHCP
+  # DHCP, before anti_smurf: a DISCOVER comes from 0.0.0.0, which fib classifies as a broadcast source.
   for dc in state.dhcp:
     for iface in dc.zone.interfaces:
       case dc.role
@@ -591,6 +589,8 @@ proc buildRuleset*(state: FirewallState): NftRuleset =
         cmds.add addRule(fam, tn, "input", @[matchStmt(opEq, metaExpr("iifname"), strExpr(iface)),
           matchStmt(opEq, payloadExpr("udp", "sport"), intExpr(68)),
           matchStmt(opEq, payloadExpr("udp", "dport"), intExpr(67)), acceptStmt()])
+
+  cmds.addConntrackPreamble(fam, tn, "input", hasInvalidExceptions)
 
   # TCP strict
   if state.laundry.tcpStrict:

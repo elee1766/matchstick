@@ -93,11 +93,11 @@ table inet matchstick {
     chain input {
         type filter hook input priority filter + 5; policy drop;
         iif lo accept
+        iifname eth0 udp sport 67 udp dport 68 accept
+        iifname eth1 udp sport 68 udp dport 67 accept
         ct state { established, related } accept
         ct state invalid drop
         jump anti_smurf
-        iifname eth0 udp sport 67 udp dport 68 accept
-        iifname eth1 udp sport 68 udp dport 67 accept
         jump tcp_strict
         jump icmp_v4
         jump icmp_v6
