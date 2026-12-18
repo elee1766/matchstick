@@ -19,12 +19,14 @@ when not defined(emscripten):
   switch("passC", "-DLUA_USE_POSIX")
   switch("passL", "-lm")
 
-  # Static build with musl for portable binary (works on glibc + musl systems)
-  let muslGcc = findExe("musl-gcc")
-  if muslGcc != "":
-    switch("gcc.exe", muslGcc)
-    switch("gcc.linkerexe", muslGcc)
-    switch("passL", "-static")
+  # Static build with musl for portable binary (works on glibc + musl systems).
+  # Pass -d:noStatic for faster test compilation without static linking overhead.
+  when not defined(noStatic):
+    let muslGcc = findExe("musl-gcc")
+    if muslGcc != "":
+      switch("gcc.exe", muslGcc)
+      switch("gcc.linkerexe", muslGcc)
+      switch("passL", "-static")
 
 # begin Nimble config (version 2)
 when withDir(thisDir(), system.fileExists("nimble.paths")):

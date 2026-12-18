@@ -52,17 +52,19 @@ Output (JSON to stdout):
   }
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import os
+import select
 import socket
 import sys
 import tempfile
 import time
 
 CLONE_NEWNET = 0x40000000
-PROBE_TIMEOUT_ACCEPT = 2.0
-PROBE_TIMEOUT_DROP = 1.5
+PROBE_TIMEOUT_ACCEPT = 1.5
+PROBE_TIMEOUT_DROP = 0.3
 
 
 def read_all(fd):
@@ -150,13 +152,14 @@ def run_input(ruleset, spec):
     host_ip = host_addr.split("/")[0]
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
-    os.system("ip link set lo up")
-    for cmd in extra_setup:
-        os.system(cmd)
-
-    os.system(f"ip link add {veth_host} type veth peer name _ms_probe_peer")
-    os.system(f"ip link set {veth_host} up")
-    os.system(f"ip addr add {host_addr} dev {veth_host}")
+    setup_cmds = ["ip link set lo up"]
+    setup_cmds.extend(extra_setup)
+    setup_cmds.extend([
+        f"ip link add {veth_host} type veth peer name _ms_probe_peer",
+        f"ip link set {veth_host} up",
+        f"ip addr add {host_addr} dev {veth_host}",
+    ])
+    os.system(" && ".join(setup_cmds))
 
     pid, sync_w, result_r = spawn_child(libc)
     if pid == 0:
@@ -165,13 +168,11 @@ def run_input(ruleset, spec):
         os.read(sync_r, 1)
         os.close(sync_r)
 
-        os.system("ip link set lo up")
-        os.system("ip link set _ms_probe_peer up")
-        os.system(f"ip addr add {client_addr} dev _ms_probe_peer")
-        time.sleep(0.05)
+        os.system(
+            f"ip link set lo up && ip link set _ms_probe_peer up && ip addr add {client_addr} dev _ms_probe_peer"
+        )
 
-        results = []
-        for p in probes:
+        def run_one(p):
             proto = p.get("proto", "tcp")
             port = p["port"]
             expect = p["expect"]
@@ -180,10 +181,16 @@ def run_input(ruleset, spec):
                 got = probe_tcp(host_ip, port, timeout)
             else:
                 got = f"unsupported_proto:{proto}"
-            results.append({
+            return {
                 "proto": proto, "port": port,
                 "expect": expect, "got": got, "pass": got == expect,
-            })
+            }
+
+        if len(probes) <= 1:
+            results = [run_one(p) for p in probes]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(probes), 16)) as pool:
+                results = list(pool.map(run_one, probes))
 
         os.write(result_w, json.dumps({"ok": True, "results": results}).encode())
         os.close(result_w)
@@ -256,79 +263,104 @@ def run_forward(ruleset, spec):
     wan_server_ip = wan_server_addr.split("/")[0]
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
-    os.system("ip link set lo up")
-    os.system("sysctl -qw net.ipv4.ip_forward=1")
+    fw_setup = [
+        "ip link set lo up",
+        "sysctl -qw net.ipv4.ip_forward=1",
+        f"ip link add {lan_iface} type veth peer name _ms_lan_peer",
+        f"ip link set {lan_iface} up",
+        f"ip addr add {lan_host_addr} dev {lan_iface}",
+        f"ip link add {wan_iface} type veth peer name _ms_wan_peer",
+        f"ip link set {wan_iface} up",
+        f"ip addr add {wan_host_addr} dev {wan_iface}",
+    ]
+    fw_setup.extend(extra_setup)
+    os.system(" && ".join(fw_setup))
 
-    # LAN veth pair
-    os.system(f"ip link add {lan_iface} type veth peer name _ms_lan_peer")
-    os.system(f"ip link set {lan_iface} up")
-    os.system(f"ip addr add {lan_host_addr} dev {lan_iface}")
-
-    # WAN veth pair
-    os.system(f"ip link add {wan_iface} type veth peer name _ms_wan_peer")
-    os.system(f"ip link set {wan_iface} up")
-    os.system(f"ip addr add {wan_host_addr} dev {wan_iface}")
-
-    # Extra setup runs after veths exist (may reference them)
-    for cmd in extra_setup:
-        os.system(cmd)
+    # Pipes for server listen-ready and client-done notifications
+    srv_listen_r, srv_listen_w = os.pipe()
+    srv_done_r, srv_done_w = os.pipe()
 
     # Spawn server child (WAN side)
     pid_srv, srv_sync_w, srv_result_r = spawn_child(libc)
     if pid_srv == 0:
+        os.close(srv_listen_r)
+        os.close(srv_done_w)
         sync_r, result_w = srv_sync_w, srv_result_r
         os.read(sync_r, 1)
         os.close(sync_r)
 
-        os.system("ip link set lo up")
-        os.system("ip link set _ms_wan_peer up")
-        os.system(f"ip addr add {wan_server_addr} dev _ms_wan_peer")
-        os.system(f"ip route add default via {wan_host_ip}")
+        os.system(
+            f"ip link set lo up && ip link set _ms_wan_peer up && "
+            f"ip addr add {wan_server_addr} dev _ms_wan_peer && "
+            f"ip route add default via {wan_host_ip}"
+        )
 
-        # Accept connections and report source IP for each
+        # Accept connections and report source IP for each; stop immediately
+        # when parent signals client completion via srv_done_r.
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((wan_server_ip, server_port))
         s.listen(10)
-        s.settimeout(10)
+        os.write(srv_listen_w, b"L")
+        os.close(srv_listen_w)
 
         observed = []
-        for _ in probes:
-            try:
-                conn, addr = s.accept()
-                conn.recv(64)
-                conn.close()
-                observed.append(addr[0])
-            except socket.timeout:
-                observed.append("timeout")
-            except Exception as e:
-                observed.append(f"error:{e}")
+        deadline = time.monotonic() + 5.0
+        while len(observed) < len(probes):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            readable, _, _ = select.select([s, srv_done_r], [], [], remaining)
+            if s in readable:
+                try:
+                    conn, addr = s.accept()
+                    conn.settimeout(1.0)
+                    try:
+                        conn.recv(64)
+                    except OSError:
+                        pass
+                    conn.close()
+                    observed.append(addr[0])
+                except Exception as e:
+                    observed.append(f"error:{e}")
+            elif srv_done_r in readable:
+                # Client finished; drain any already-queued connection, then stop.
+                r2, _, _ = select.select([s], [], [], 0.01)
+                if s not in r2:
+                    break
 
         s.close()
+        os.close(srv_done_r)
         os.write(result_w, json.dumps(observed).encode())
         os.close(result_w)
         os._exit(0)
 
+    os.close(srv_listen_w)
+    os.close(srv_done_r)
+
     # Spawn client child (LAN side)
     pid_cli, cli_sync_w, cli_result_r = spawn_child(libc)
     if pid_cli == 0:
+        os.close(srv_listen_r)
+        os.close(srv_done_w)
         sync_r, result_w = cli_sync_w, cli_result_r
         os.read(sync_r, 1)
         os.close(sync_r)
 
-        os.system("ip link set lo up")
-        os.system("ip link set _ms_lan_peer up")
-        os.system(f"ip addr add {lan_client_addr} dev _ms_lan_peer")
         lan_gw = lan_host_addr.split("/")[0]
-        os.system(f"ip route add default via {lan_gw}")
-        time.sleep(0.1)
+        os.system(
+            f"ip link set lo up && ip link set _ms_lan_peer up && "
+            f"ip addr add {lan_client_addr} dev _ms_lan_peer && "
+            f"ip route add default via {lan_gw}"
+        )
 
         conn_results = []
         for p in probes:
             dest_ip = p.get("dest_ip", wan_server_ip)
             dest_port = p.get("dest_port", server_port)
+            expect_blocked = p.get("expect_blocked", False)
             c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            c.settimeout(3)
+            c.settimeout(PROBE_TIMEOUT_DROP if expect_blocked else PROBE_TIMEOUT_ACCEPT)
             try:
                 c.connect((dest_ip, dest_port))
                 c.send(b"probe")
@@ -343,14 +375,15 @@ def run_forward(ruleset, spec):
                     conn_results.append("rejected")
                 else:
                     conn_results.append(f"error:{e.errno}")
+            finally:
+                c.close()
 
         os.write(result_w, json.dumps(conn_results).encode())
         os.close(result_w)
         os._exit(0)
 
     # --- parent: firewall ---
-    os.system(f"ip link set _ms_wan_peer netns {pid_srv}")
-    os.system(f"ip link set _ms_lan_peer netns {pid_cli}")
+    os.system(f"ip link set _ms_wan_peer netns {pid_srv} && ip link set _ms_lan_peer netns {pid_cli}")
 
     apply_cmd = spec.get("apply_cmd")
     with tempfile.NamedTemporaryFile("w", prefix="_ms_probe_", suffix=".nft", delete=False) as f:
@@ -368,22 +401,38 @@ def run_forward(ruleset, spec):
         print(json.dumps({"ok": False, "error": "apply failed"}))
         os.write(srv_sync_w, b"G")
         os.write(cli_sync_w, b"G")
+        try:
+            os.write(srv_done_w, b"D")
+        except OSError:
+            pass
+        os.close(srv_listen_r)
+        os.close(srv_done_w)
         os.waitpid(pid_srv, 0)
         os.waitpid(pid_cli, 0)
         sys.exit(1)
 
-    # Start server first, then client
+    # Start server and wait for it to bind/listen, then start client
     os.write(srv_sync_w, b"G")
     os.close(srv_sync_w)
-    time.sleep(0.1)  # let server bind
+    os.read(srv_listen_r, 1)
+    os.close(srv_listen_r)
+
     os.write(cli_sync_w, b"G")
     os.close(cli_sync_w)
 
     cli_data = read_all(cli_result_r)
-    srv_data = read_all(srv_result_r)
     os.close(cli_result_r)
-    os.close(srv_result_r)
     os.waitpid(pid_cli, 0)
+
+    # Tell server client is done so blocked probes don't wait for a timeout
+    try:
+        os.write(srv_done_w, b"D")
+    except OSError:
+        pass
+    os.close(srv_done_w)
+
+    srv_data = read_all(srv_result_r)
+    os.close(srv_result_r)
     os.waitpid(pid_srv, 0)
 
     try:

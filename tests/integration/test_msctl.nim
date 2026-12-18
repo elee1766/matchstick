@@ -20,9 +20,14 @@ ip link add eth2 type dummy 2>/dev/null;
 ip link add docker0 type dummy 2>/dev/null;
 """
 
+var tmpCounter = 0
+proc uniqueTempFile(prefix, ext: string): string =
+  inc tmpCounter
+  getTempDir() / (prefix & "_" & $getCurrentProcessId() & "_" & $tmpCounter & ext)
+
 proc msctlCmd(config: string, cmd: string, extraEnv = ""): tuple[output: string, exitCode: int] =
   ## Run msctl inside a user+net namespace with dummy interfaces.
-  let tmpConfig = getTempDir() / "matchstick_msctl_test.lua"
+  let tmpConfig = uniqueTempFile("matchstick_msctl_test", ".lua")
   writeFile(tmpConfig, config)
   defer: removeFile(tmpConfig)
   let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -34,7 +39,7 @@ proc msctlCmd(config: string, cmd: string, extraEnv = ""): tuple[output: string,
 
 proc msctlSequence(config: string, cmds: seq[string]): tuple[output: string, exitCode: int] =
   ## Run a sequence of msctl commands in a single namespace.
-  let tmpConfig = getTempDir() / "matchstick_msctl_test.lua"
+  let tmpConfig = uniqueTempFile("matchstick_msctl_seq", ".lua")
   writeFile(tmpConfig, config)
   defer: removeFile(tmpConfig)
   let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -242,7 +247,7 @@ suite "msctl probe: enable applies working rules":
     if not canProbe: skip()
     else:
       # Write config to a temp file the msctl apply_cmd can use
-      let tmpConfig = getTempDir() / "matchstick_msctl_probe.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_probe", ".lua")
       writeFile(tmpConfig, cfgSimple)
       defer: removeFile(tmpConfig)
 
@@ -252,8 +257,8 @@ suite "msctl probe: enable applies working rules":
 
       # We pass an empty ruleset since msctl does its own render+apply.
       # The apply_cmd overrides the default nft -f path.
-      let specFile = getTempDir() / "matchstick_msctl_probe_spec.json"
-      let rulesetFile = getTempDir() / "matchstick_msctl_probe.nft"
+      let specFile = uniqueTempFile("matchstick_msctl_probe_spec", ".json")
+      let rulesetFile = uniqueTempFile("matchstick_msctl_probe", ".nft")
       writeFile(rulesetFile, "")  # unused, msctl renders its own
 
       var probeArr = newJArray()
@@ -292,7 +297,7 @@ suite "msctl probe: enable applies working rules":
   test "msctl enable with two zones then probe both sides":
     if not canProbe: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_probe2.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_probe2", ".lua")
       writeFile(tmpConfig, cfgTwoZone)
       defer: removeFile(tmpConfig)
 
@@ -301,8 +306,8 @@ suite "msctl probe: enable applies working rules":
                      " " & quoteShell(msctlBin) & " enable"
 
       # WAN side: SSH accepted, others dropped
-      let specFile = getTempDir() / "matchstick_msctl_probe2_spec.json"
-      let rulesetFile = getTempDir() / "matchstick_msctl_probe2.nft"
+      let specFile = uniqueTempFile("matchstick_msctl_probe2_spec", ".json")
+      let rulesetFile = uniqueTempFile("matchstick_msctl_probe2", ".nft")
       writeFile(rulesetFile, "")
 
       var probeArr = newJArray()
@@ -347,7 +352,7 @@ suite "msctl re-apply":
   test "re-apply same config does not duplicate rules":
     if not canRun: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_reapply.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_reapply", ".lua")
       writeFile(tmpConfig, cfgSimple)
       defer: removeFile(tmpConfig)
       let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -363,7 +368,7 @@ suite "msctl re-apply":
   test "config change replaces old rules":
     if not canRun: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_change.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_change", ".lua")
       writeFile(tmpConfig, cfgSimple)
       defer: removeFile(tmpConfig)
       let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -381,7 +386,7 @@ suite "msctl re-apply":
   test "config change removes old rules no longer present":
     if not canRun: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_remove.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_remove", ".lua")
       writeFile(tmpConfig, cfgSshHttp)
       defer: removeFile(tmpConfig)
       let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -399,7 +404,7 @@ suite "msctl disable and re-enable":
   test "disable removes all tables cleanly":
     if not canRun: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_disclean.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_disclean", ".lua")
       writeFile(tmpConfig, cfgSnat)
       defer: removeFile(tmpConfig)
       let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -414,7 +419,7 @@ suite "msctl disable and re-enable":
   test "re-enable after disable restores rules":
     if not canRun: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_reen.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_reen", ".lua")
       writeFile(tmpConfig, cfgSimple)
       defer: removeFile(tmpConfig)
       let env = "MATCHSTICK=" & quoteShell(matchstickBin) &
@@ -432,9 +437,9 @@ suite "msctl probe: re-apply config change":
   test "new port becomes reachable after re-apply":
     if not canProbe: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_reprobe.lua"
-      let tmpScript = getTempDir() / "matchstick_msctl_reprobe.sh"
-      let tmpConfig2 = getTempDir() / "matchstick_msctl_reprobe2.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_reprobe", ".lua")
+      let tmpScript = uniqueTempFile("matchstick_msctl_reprobe", ".sh")
+      let tmpConfig2 = uniqueTempFile("matchstick_msctl_reprobe2", ".lua")
       writeFile(tmpConfig, cfgSimple)
       writeFile(tmpConfig2, cfgSshHttp)
       # Script: apply first config, overwrite with second, re-apply
@@ -447,8 +452,8 @@ suite "msctl probe: re-apply config change":
         " MATCHSTICK_CONFIG=" & quoteShell(tmpConfig) &
         " " & quoteShell(msctlBin) & " enable >/dev/null 2>&1\n")
       defer: removeFile(tmpConfig); removeFile(tmpConfig2); removeFile(tmpScript)
-      let specFile = getTempDir() / "matchstick_msctl_reprobe_spec.json"
-      let rulesetFile = getTempDir() / "matchstick_msctl_reprobe.nft"
+      let specFile = uniqueTempFile("matchstick_msctl_reprobe_spec", ".json")
+      let rulesetFile = uniqueTempFile("matchstick_msctl_reprobe", ".nft")
       writeFile(rulesetFile, "")
       var probeArr = newJArray()
       probeArr.add(%*{"proto": "tcp", "port": 22, "expect": "accept"})
@@ -474,9 +479,9 @@ suite "msctl probe: re-apply config change":
   test "removed port becomes unreachable after re-apply":
     if not canProbe: skip()
     else:
-      let tmpConfig = getTempDir() / "matchstick_msctl_reprobe_rm.lua"
-      let tmpScript = getTempDir() / "matchstick_msctl_reprobe_rm.sh"
-      let tmpConfig2 = getTempDir() / "matchstick_msctl_reprobe_rm2.lua"
+      let tmpConfig = uniqueTempFile("matchstick_msctl_reprobe_rm", ".lua")
+      let tmpScript = uniqueTempFile("matchstick_msctl_reprobe_rm", ".sh")
+      let tmpConfig2 = uniqueTempFile("matchstick_msctl_reprobe_rm2", ".lua")
       writeFile(tmpConfig, cfgSshHttp)
       writeFile(tmpConfig2, cfgHttpOnly)
       # Script: apply SSH+HTTP, overwrite with HTTP-only, re-apply
@@ -489,8 +494,8 @@ suite "msctl probe: re-apply config change":
         " MATCHSTICK_CONFIG=" & quoteShell(tmpConfig) &
         " " & quoteShell(msctlBin) & " enable >/dev/null 2>&1\n")
       defer: removeFile(tmpConfig); removeFile(tmpConfig2); removeFile(tmpScript)
-      let specFile = getTempDir() / "matchstick_msctl_reprobe_rm_spec.json"
-      let rulesetFile = getTempDir() / "matchstick_msctl_reprobe_rm.nft"
+      let specFile = uniqueTempFile("matchstick_msctl_reprobe_rm_spec", ".json")
+      let rulesetFile = uniqueTempFile("matchstick_msctl_reprobe_rm", ".nft")
       writeFile(rulesetFile, "")
       var probeArr = newJArray()
       probeArr.add(%*{"proto": "tcp", "port": 80, "expect": "accept"})

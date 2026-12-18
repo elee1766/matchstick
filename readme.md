@@ -113,6 +113,19 @@ matchstick render --allow-hooks firewall.lua          # allow fw:hook shell comm
 matchstick render --allow-raw-nft firewall.lua        # allow fw:chain/fw:raw_nft
 ```
 
+## Install
+
+Prebuilt static Linux binaries (`amd64` and `arm64`) are published on the
+[GitHub Releases](https://github.com/elee1766/matchstick/releases) page:
+
+```sh
+# Download a release tarball (replace VERSION and ARCH with e.g. v0.1.0, amd64/arm64)
+curl -LO https://github.com/elee1766/matchstick/releases/download/VERSION/matchstick-VERSION-linux-ARCH.tar.gz
+tar xzf matchstick-VERSION-linux-ARCH.tar.gz
+cd matchstick-VERSION-linux-ARCH
+sudo make install
+```
+
 ## Build
 
 ```sh

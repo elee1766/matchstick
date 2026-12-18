@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools nftables
+
+      - name: Setup Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: stable
+
+      - name: Cache nimble packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nimble
+          key: nimble-${{ matrix.arch }}-${{ hashFiles('*.nimble') }}
+          restore-keys: nimble-${{ matrix.arch }}-
+
+      - name: Build static release binary
+        run: |
+          nimble build -d:release -y
+          file matchstick
+          file matchstick | grep -q "statically linked"
+          ./matchstick version
+
+      - name: Run tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          nimble test
+
+      - name: Package release artifacts
+        env:
+          ARCH: ${{ matrix.arch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          strip matchstick
+          ls -lh matchstick
+
+          pkg="matchstick-${REF_NAME}-linux-${ARCH}"
+          mkdir -p "dist-release/${pkg}/contrib/examples" \
+                   "dist-release/${pkg}/contrib/luals" \
+                   "dist-release/${pkg}/contrib/systemd" \
+                   "dist-release/${pkg}/contrib/openrc"
+
+          cp matchstick msctl Makefile LICENSE readme.md "dist-release/${pkg}/"
+          cp contrib/firewall.lua.example "dist-release/${pkg}/contrib/"
+          cp contrib/examples/*.lua "dist-release/${pkg}/contrib/examples/"
+          cp contrib/luals/matchstick.lua "dist-release/${pkg}/contrib/luals/"
+          cp contrib/systemd/matchstick.service "dist-release/${pkg}/contrib/systemd/"
+          cp contrib/openrc/matchstick "dist-release/${pkg}/contrib/openrc/"
+
+          tar -C dist-release -czf "dist-release/${pkg}.tar.gz" "${pkg}"
+          cp matchstick "dist-release/matchstick-linux-${ARCH}"
+          rm -rf "dist-release/${pkg}"
+
+          ls -lh dist-release/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          sha256sum matchstick-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--title "matchstick ${TAG}" --generate-notes --verify-tag)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" release-assets/* "${flags[@]}"

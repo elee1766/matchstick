@@ -40,25 +40,14 @@ jobs:
           file matchstick
           ls -lh matchstick
 
-      - name: Unit tests
+      - name: Run tests
         run: |
-          for t in tests/test_*.nim; do
-            echo "--- $(basename $t) ---"
-            nim c -r --hints:off --warnings:off "$t"
-          done
-
-      - name: Integration tests
-        run: |
-          for t in tests/integration/test_*.nim; do
-            echo "--- $(basename $t) ---"
-            nim c -r --hints:off --warnings:off "$t"
-          done
+          # Enable user namespaces for nft/probe/msctl integration tests
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          nimble test
 
       - name: nftables validation
         run: |
-          # Enable user namespaces if needed
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
-
           echo "--- text format ---"
           unshare --user --net --map-root-user -- \
             sh -c './matchstick render tests/testdata/full.lua 2>/dev/null | nft -c -f -'

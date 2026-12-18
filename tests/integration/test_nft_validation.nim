@@ -16,9 +16,14 @@ ip link add eth2 type dummy 2>/dev/null;
 ip link add docker0 type dummy 2>/dev/null;
 """
 
+var tmpCounter = 0
+proc uniqueTempFile(prefix, ext: string): string =
+  inc tmpCounter
+  getTempDir() / (prefix & "_" & $getCurrentProcessId() & "_" & $tmpCounter & ext)
+
 proc nftCheck(ruleset: string, json = false): tuple[ok: bool, error: string] =
   ## Validate a ruleset via nft -c -f <tmpfile> inside a user namespace with dummy interfaces.
-  let tmpFile = getTempDir() / "matchstick_nft_check.nft"
+  let tmpFile = uniqueTempFile("matchstick_nft_check", ".nft")
   writeFile(tmpFile, ruleset)
   defer: removeFile(tmpFile)
   let flag = if json: "-j" else: ""
@@ -30,7 +35,7 @@ proc nftCheck(ruleset: string, json = false): tuple[ok: bool, error: string] =
 
 proc nftApplyAndList(ruleset: string): tuple[ok: bool, listed: string, error: string] =
   ## Apply a ruleset and list it back, inside a user namespace with dummy interfaces.
-  let tmpFile = getTempDir() / "matchstick_nft_apply.nft"
+  let tmpFile = uniqueTempFile("matchstick_nft_apply", ".nft")
   writeFile(tmpFile, ruleset)
   defer: removeFile(tmpFile)
   let cmd = "unshare --user --net --map-root-user -- sh -c " &
@@ -44,7 +49,7 @@ proc nftApplyAndList(ruleset: string): tuple[ok: bool, listed: string, error: st
 
 proc renderConfig(config: string): tuple[text: string, json: string, ok: bool, error: string] =
   ## Write config to temp file, render as text and JSON.
-  let tmpFile = getTempDir() / "matchstick_nft_test.lua"
+  let tmpFile = uniqueTempFile("matchstick_nft_test", ".lua")
   writeFile(tmpFile, config)
   defer: removeFile(tmpFile)
 

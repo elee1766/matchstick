@@ -6,9 +6,14 @@ import std/[os, osproc, strutils]
 const projectRoot = currentSourcePath().parentDir().parentDir().parentDir()
 const matchstickBin = projectRoot / "matchstick"
 
+var tmpCounter = 0
+proc uniqueTempFile(prefix, ext: string): string =
+  inc tmpCounter
+  getTempDir() / (prefix & "_" & $getCurrentProcessId() & "_" & $tmpCounter & ext)
+
 proc checkLua(code: string, extraArgs: string = ""): tuple[output: string, exitCode: int] =
   ## Write Lua code to a temp file and run matchstick check on it.
-  let tmpFile = getTempDir() / "matchstick_test.lua"
+  let tmpFile = uniqueTempFile("matchstick_test", ".lua")
   writeFile(tmpFile, code)
   let args = if extraArgs == "": "" else: extraArgs & " "
   let (output, exitCode) = execCmdEx(matchstickBin & " check " & args & quoteShell(tmpFile))
@@ -307,7 +312,7 @@ suite "Per-rule comments":
     check exitCode == 0
 
   test "comment appears in rendered output":
-    let tmpFile = getTempDir() / "matchstick_comment_test.lua"
+    let tmpFile = uniqueTempFile("matchstick_comment_test", ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       local wan = fw:zone("wan", "eth0")
@@ -321,7 +326,7 @@ suite "Per-rule comments":
     check "Allow SSH from WAN" in output
 
   test "comment appears in JSON output":
-    let tmpFile = getTempDir() / "matchstick_comment_json_test.lua"
+    let tmpFile = uniqueTempFile("matchstick_comment_json_test", ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       local wan = fw:zone("wan", "eth0")
@@ -356,7 +361,7 @@ suite "Raw nft statements via fw:chain()":
     check exitCode == 0
 
   test "notrack renders in text output":
-    let tmpFile = getTempDir() / "matchstick_notrack_test.lua"
+    let tmpFile = uniqueTempFile("matchstick_notrack_test", ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       fw:chain("prerouting", {
@@ -370,7 +375,7 @@ suite "Raw nft statements via fw:chain()":
     check "notrack" in output
 
   test "queue renders in text output":
-    let tmpFile = getTempDir() / "matchstick_queue_test.lua"
+    let tmpFile = uniqueTempFile("matchstick_queue_test", ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       fw:chain("input", {
@@ -396,7 +401,7 @@ ufw allow from 203.0.113.42 to any port 9001
 """
 
   proc importUfw(input: string): tuple[output: string, exitCode: int] =
-    let tmpFile = getTempDir() / "matchstick_ufw_input.txt"
+    let tmpFile = uniqueTempFile("matchstick_ufw_input", ".txt")
     writeFile(tmpFile, input)
     let (output, exitCode) = execCmdEx(matchstickBin & " import-ufw < " & quoteShell(tmpFile) & " 2>&1")
     removeFile(tmpFile)
@@ -433,7 +438,7 @@ ufw allow from 203.0.113.42 to any port 9001
     let (luaOutput, importExit) = importUfw(ufwInput)
     check importExit == 0
     # Write the generated Lua and check it with matchstick
-    let tmpLua = getTempDir() / "matchstick_ufw_generated.lua"
+    let tmpLua = uniqueTempFile("matchstick_ufw_generated", ".lua")
     writeFile(tmpLua, luaOutput)
     let (checkOutput, checkExit) = execCmdEx(matchstickBin & " check " & quoteShell(tmpLua) & " 2>&1")
     removeFile(tmpLua)
@@ -443,7 +448,7 @@ ufw allow from 203.0.113.42 to any port 9001
   test "import-ufw output renders valid nftables":
     let (luaOutput, importExit) = importUfw(ufwInput)
     check importExit == 0
-    let tmpLua = getTempDir() / "matchstick_ufw_render.lua"
+    let tmpLua = uniqueTempFile("matchstick_ufw_render", ".lua")
     writeFile(tmpLua, luaOutput)
     let (renderOutput, renderExit) = execCmdEx(matchstickBin & " render " & quoteShell(tmpLua) & " 2>/dev/null")
     removeFile(tmpLua)
@@ -490,7 +495,7 @@ suite "Sysctl overrides":
 
 suite "Audit regression checks":
   test "binary Lua bytecode is rejected":
-    let tmpFile = getTempDir() / "matchstick_bytecode.lua"
+    let tmpFile = uniqueTempFile("matchstick_bytecode", ".lua")
     writeFile(tmpFile, "\x1bLua\x55\x00\x19\x93\r\n\x1a\n")
     let (output, exitCode) = execCmdEx(matchstickBin & " check " & quoteShell(tmpFile) & " 2>&1")
     removeFile(tmpFile)
@@ -546,7 +551,7 @@ suite "Audit regression checks":
     check exitCode == 1
 
   test "fw:laundry preserves earlier settings across calls":
-    let tmpFile = getTempDir() / "matchstick_laundry.lua"
+    let tmpFile = uniqueTempFile("matchstick_laundry", ".lua")
     writeFile(tmpFile, """
       fw:zone("fw")
       fw:zone("wan", "eth0")
@@ -560,7 +565,7 @@ suite "Audit regression checks":
     check "fib daddr type broadcast" notin output
 
   test "fw:include supports >8 sibling files, subdir+sibling, globs, and rejects cycles":
-    let incDir = getTempDir() / "matchstick_inc_test"
+    let incDir = uniqueTempFile("matchstick_inc_test", "")
     createDir(incDir / "sub")
     defer: removeDir(incDir)
     for i in 1..10:
@@ -598,7 +603,7 @@ suite "Audit regression checks":
     check "circular include" in outCyc
 
   test "hyphenated ICMP type, portless proto, IPv6 host, rule.log, wildcard output/forward":
-    let tmpFile = getTempDir() / "matchstick_rules_reg.lua"
+    let tmpFile = uniqueTempFile("matchstick_rules_reg", ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       local wan = fw:zone("wan", "eth0")
@@ -633,8 +638,8 @@ ufw allow from 2001:db8::1 to any port 22 proto tcp
 ufw limit from 10.10.0.0/16 to any port 22 proto tcp
 ufw route allow out on eth0.100
 """
-    let tmpUfw = getTempDir() / "matchstick_ufw_complex.txt"
-    let tmpLua = getTempDir() / "matchstick_ufw_complex.lua"
+    let tmpUfw = uniqueTempFile("matchstick_ufw_complex", ".txt")
+    let tmpLua = uniqueTempFile("matchstick_ufw_complex", ".lua")
     writeFile(tmpUfw, ufwComplex)
     let (luaOut, impEc) = execCmdEx(matchstickBin & " import-ufw < " & quoteShell(tmpUfw) & " 2>&1")
     removeFile(tmpUfw)

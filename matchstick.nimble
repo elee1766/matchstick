@@ -11,15 +11,7 @@ requires "nim >= 2.2.0"
 
 # Tasks
 task test, "Run all tests":
-  echo "=== Unit tests ==="
-  for f in listFiles("tests"):
-    if f.endsWith(".nim"):
-      exec "nim c -r --hints:off --warnings:off " & f
-  echo ""
-  echo "=== Integration tests ==="
-  for f in listFiles("tests/integration"):
-    if f.endsWith(".nim"):
-      exec "nim c -r --hints:off --warnings:off " & f
+  exec "sh scripts/run-tests.sh"
 
 task wasm, "Build WASM playground (requires Emscripten)":
   exec "nim c --cpu:wasm32 -d:emscripten -d:noSystem -d:release " &

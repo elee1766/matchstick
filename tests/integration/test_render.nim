@@ -288,7 +288,7 @@ suite "Sysctl derivation":
 suite "Sysctl unset":
   test "fw:sysctl(key, false) removes derived entry":
     # Write a config that would normally derive ip_forward, then unset it
-    let tmpFile = getTempDir() / "matchstick_sysctl_unset.lua"
+    let tmpFile = getTempDir() / ("matchstick_sysctl_unset_" & $getCurrentProcessId() & ".lua")
     writeFile(tmpFile, """
       local self = fw:zone("fw")
       local wan = fw:zone("wan", "eth0")
